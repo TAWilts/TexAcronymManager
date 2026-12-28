@@ -11,7 +11,9 @@ import threading
 from typing import Any, Callable
 from uuid import uuid4
 
+from . import web_ui
 from .bib_migration import build_key_migration, migrate_tex_files
+from .desktop_startup import run_smoke_test, show_load_error
 from .i18n import DEFAULT_LANGUAGE, normalize_language
 from .importing import parse_acronym_package, read_tex_file
 from .model import CommandEntry, acronym_to_entry, command_map, validate_entry
@@ -34,6 +36,7 @@ from .workspace import (
     create_workspace,
     join_workspace,
     load_workspace,
+    merge_legacy_entries,
     preview_local_entries,
     rename_participant,
     save_local_entries,
@@ -114,7 +117,7 @@ def _editor_profile(profile: dict[str, object]) -> dict[str, object]:
 
 def build_desktop_html() -> str:
     """Embed the shared frontend in one self-contained desktop document."""
-    assets = files("tacroman.web_ui")
+    assets = files(web_ui)
     template = assets.joinpath("index.html").read_text(encoding="utf-8")
     stylesheet = assets.joinpath("app.css").read_text(encoding="utf-8")
     script = assets.joinpath("app.js").read_text(encoding="utf-8")
@@ -246,7 +249,6 @@ class WebAppController:
     def snapshot(self) -> dict[str, object]:
         with self._lock:
             current = self._refresh_workspace()
-            local_uids = {entry.uid for entry in current.local_entries}
             return {
                 "hostKind": "desktop",
                 "workspacePath": str(self.workspace_path),
@@ -310,12 +312,13 @@ class WebAppController:
     def _send_error(self, error: object) -> None:
         self.emit({"type": "error", "message": str(error)})
 
-    def _ensure_revision(self, expected: object) -> None:
-        current = load_workspace(self.workspace_path, self.installation_id)
+    def _ensure_revision(self, expected: object) -> WorkspaceSnapshot:
+        current = self._refresh_workspace()
         if not isinstance(expected, str) or current.revision != expected:
             raise DatabaseConflictError(
                 "The workspace changed outside this editor. Reload it before saving again."
             )
+        return current
 
     def _save_entry(self, message: dict[str, object]) -> None:
         raw_entry = message.get("entry")
@@ -328,8 +331,7 @@ class WebAppController:
         ):
             raise ValueError("The entry request is invalid.")
 
-        self._ensure_revision(message.get("revision"))
-        current = self._refresh_workspace()
+        current = self._ensure_revision(message.get("revision"))
         entries = list(current.local_entries)
         raw_uid = raw_entry.get("uid")
         candidate = CommandEntry(
@@ -347,6 +349,8 @@ class WebAppController:
 
         index = next((index for index, entry in enumerate(entries) if entry.uid == candidate.uid), None)
         if index is None:
+            if raw_uid is not None:
+                raise ValueError("The selected entry is read-only or no longer exists.")
             entries.append(candidate)
         else:
             entries[index] = candidate
@@ -363,12 +367,11 @@ class WebAppController:
         uid = message.get("uid")
         if not isinstance(uid, str) or not uid:
             raise ValueError("The delete request is invalid.")
-        self._ensure_revision(message.get("revision"))
-        current = self._refresh_workspace()
+        current = self._ensure_revision(message.get("revision"))
         entries = list(current.local_entries)
         remaining = [entry for entry in entries if entry.uid != uid]
-        if len(entries) == len(remaining):
-            raise ValueError("The selected entry no longer exists.")
+        if len(entries) - len(remaining) != 1:
+            raise ValueError("The selected entry is read-only, ambiguous or no longer exists.")
         self._workspace = save_local_entries(self.workspace_path, self.installation_id, current.revision, remaining)
         self._known_workspace_revision = self._workspace.revision
         self._write_output(self._workspace)
@@ -441,7 +444,7 @@ class WebAppController:
         mode = message.get("mode")
         if mode not in {"merge", "replace"}:
             raise ValueError("The import mode must be merge or replace.")
-        current = self._refresh_workspace()
+        current = self._ensure_revision(message.get("revision"))
         entries = list(current.local_entries)
         if mode == "replace":
             entries = unique_imports
@@ -466,23 +469,22 @@ class WebAppController:
             return
         selected = selected.expanduser().resolve()
         imported = load_database(selected)
-        by_uid = {entry.uid: entry for entry in self._workspace.local_entries}
-        for entry in imported:
-            by_uid[entry.uid] = entry
-        proposed = list(by_uid.values())
-        merged, conflicts = preview_local_entries(self._workspace, proposed)
-        current_duplicate_count = sum(max(0, len(item.sources) - 1) for item in self._workspace.merged_entries)
+        current = self._ensure_revision(message.get("revision"))
+        proposed = merge_legacy_entries(current.local_entries, imported)
+        added = len(proposed) - len(current.local_entries)
+        merged, conflicts = preview_local_entries(current, proposed)
+        current_duplicate_count = sum(max(0, len(item.sources) - 1) for item in current.merged_entries)
         proposed_duplicate_count = sum(max(0, len(item.sources) - 1) for item in merged)
         token = str(uuid4())
-        self._pending_database_import = (token, selected, proposed, self._workspace.revision)
+        self._pending_database_import = (token, selected, proposed, current.revision)
         self.emit({
             "type": "importPreview",
             "token": token,
             "path": str(selected),
-            "importedCount": len(imported),
-            "identicalDuplicates": max(0, proposed_duplicate_count - current_duplicate_count),
+            "importedCount": added,
+            "identicalDuplicates": len(imported) - added + max(0, proposed_duplicate_count - current_duplicate_count),
             "conflicts": [conflict.label for conflict in conflicts],
-            "revision": self._workspace.revision,
+            "revision": current.revision,
         })
 
     def _commit_database_import(self, message: dict[str, object]) -> None:
@@ -824,8 +826,8 @@ class WebAppController:
                     return
                 raise ValueError("The TAcroMan desktop host received an unknown request.")
             except (DatabaseConflictError, WorkspaceConflictError) as error:
-                self._send_error(error)
                 self._send_snapshot("external")
+                self._send_error(error)
             except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError) as error:
                 self._send_error(error)
 
@@ -1042,25 +1044,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--database", type=Path, help="Legacy JSON database offered for explicit import.")
     parser.add_argument("--output", type=Path, help="Path of the generated output file.")
     parser.add_argument("--profiles", type=Path, help="Optional JSON file with command-definition profiles.")
+    parser.add_argument("--smoke-test", action="store_true", help="Check the native UI in a temporary workspace and exit.")
     return parser
 
 
-def main(argv: list[str] | None = None) -> None:
-    args = build_parser().parse_args(argv)
-    try:
-        import webview
-    except ImportError as error:
-        raise SystemExit(
-            "TAcroMan's web desktop requires pywebview. Reinstall TAcroMan with its current dependencies."
-        ) from error
+def _create_desktop(*, minimized: bool = False, **controller_args: Any) -> tuple[Any, Any, DesktopWebApi]:
+    import webview
 
-    api = DesktopWebApi(
-        WebAppController,
-        workspace_path=args.workspace,
-        database_path=args.database,
-        output_path=args.output,
-        profiles_path=args.profiles,
-    )
+    api = DesktopWebApi(WebAppController, **controller_args)
     window = webview.create_window(
         APP_NAME,
         html=build_desktop_html(),
@@ -1069,7 +1060,35 @@ def main(argv: list[str] | None = None) -> None:
         height=760,
         min_size=(760, 520),
         background_color="#111827",
+        minimized=minimized,
     )
     api._attach_window(window)
     window.events.closed += api._stop
-    webview.start(api._watch)
+    return webview, window, api
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    if args.smoke_test:
+        run_smoke_test(_create_desktop)
+        return
+
+    try:
+        webview, _window, api = _create_desktop(
+            workspace_path=args.workspace,
+            database_path=args.database,
+            output_path=args.output,
+            profiles_path=args.profiles,
+        )
+    except ModuleNotFoundError as error:
+        if error.name != "webview":
+            raise
+        raise SystemExit(
+            "TAcroMan's web desktop requires pywebview. Reinstall TAcroMan with its current dependencies."
+        ) from error
+    try:
+        webview.start(api._watch)
+    except Exception as error:
+        if not show_load_error(error, api._controller.language):
+            raise
+        raise SystemExit(1) from error

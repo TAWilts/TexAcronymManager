@@ -14,8 +14,13 @@ import {
   createWorkspace as createWorkspaceOnDisk,
   DEFAULT_WORKSPACE_PROFILE,
   joinWorkspace,
+  legacyEntries,
   loadWorkspace,
   MANIFEST_FILENAME,
+  mergeLegacyEntries,
+  previewLocalEntries,
+  saveLocalEntries,
+  WorkspaceConflictError,
   WorkspaceSnapshot,
 } from "./workspace";
 
@@ -83,6 +88,46 @@ export class DatabaseManager implements vscode.Disposable {
 
   async selectDatabase(): Promise<vscode.Uri | undefined> {
     return this.selectWorkspace();
+  }
+
+  async importLegacyDatabase(expectedRevision?: string): Promise<boolean> {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFiles: true,
+      canSelectFolders: false,
+      canSelectMany: false,
+      filters: { "Legacy TAcroMan database": ["json"] },
+      title: "Import existing TAcroMan database",
+    });
+    if (!picked?.[0]) return false;
+    const workspace = await this.loadWorkspace();
+    if (!workspace) throw new Error("No TAcroMan workspace is selected.");
+    if (expectedRevision !== undefined && expectedRevision !== workspace.revision) throw new WorkspaceConflictError();
+
+    const raw = JSON.parse(new TextDecoder("utf8").decode(await vscode.workspace.fs.readFile(picked[0]))) as unknown;
+    const imported = legacyEntries(raw);
+    const proposed = mergeLegacyEntries(workspace.localEntries, imported);
+    const preview = previewLocalEntries(workspace, proposed);
+    const added = proposed.length - workspace.localEntries.length;
+    const duplicates = (entries: WorkspaceSnapshot["entries"]) =>
+      entries.reduce((count, entry) => count + Math.max(0, entry.sources.length - 1), 0);
+    const duplicateCount = imported.length - added + Math.max(0, duplicates(preview.entries) - duplicates(workspace.entries));
+    const conflicts = preview.conflicts.map((conflict) => conflict.label);
+    const decision = await vscode.window.showWarningMessage(
+      `Import ${added} new entries into your participant fragment?`,
+      {
+        modal: true,
+        detail: `Identical duplicates: ${duplicateCount}\nConflicts after import: ${conflicts.length ? conflicts.join(", ") : "0"}\n\nThe source file and foreign fragments will not be changed.`,
+      },
+      "Import",
+    );
+    if (decision !== "Import") return false;
+    const selected = await this.loadWorkspace();
+    if (selected?.workspacePath !== workspace.workspacePath
+        || selected.localOwner.installation_id !== workspace.localOwner.installation_id) throw new WorkspaceConflictError();
+    await saveLocalEntries(workspace.workspacePath, workspace.localOwner.installation_id, workspace.revision, proposed);
+    await updateDesktopIntegrationState({ legacyDatabasePath: undefined, databasePath: undefined });
+    this.clearCache();
+    return true;
   }
 
   async createNewWorkspace(): Promise<vscode.Uri | undefined> {
@@ -202,11 +247,15 @@ export class DatabaseManager implements vscode.Disposable {
     const workspacePath = workspacePathFromIntegrationState(state);
     const installationId = installationIdFromIntegrationState(state);
     if (!workspacePath || !installationId) return undefined;
-    if (this.cache?.workspacePath === workspacePath) return this.cache.snapshot;
+    if (this.cache?.workspacePath === workspacePath && this.cache.snapshot.localOwner.installation_id === installationId) {
+      return this.cache.snapshot;
+    }
     try {
       return await this.readWorkspace(workspacePath, installationId);
     } catch (error) {
-      if (this.lastValid?.workspacePath === workspacePath) return this.lastValid.snapshot;
+      if (this.lastValid?.workspacePath === workspacePath && this.lastValid.snapshot.localOwner.installation_id === installationId) {
+        return this.lastValid.snapshot;
+      }
       throw error;
     }
   }

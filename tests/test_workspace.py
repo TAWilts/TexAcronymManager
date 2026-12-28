@@ -139,6 +139,45 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(imported.local_entries[0].uid, entry.uid)
             self.assertEqual(legacy.read_bytes(), original)
 
+    def test_repeated_legacy_import_keeps_uid_and_rejects_collisions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "shared"
+            original = create_workspace(root, self.first, self.profile)
+            legacy = base / "entries.json"
+            legacy.write_text('[{"short":"ABC","long":"first"}]', encoding="utf-8")
+            first = import_legacy_database(root, self.first, original.revision, legacy)
+            again = import_legacy_database(root, self.first, first.revision, legacy)
+            self.assertEqual(again.local_entries, first.local_entries)
+            entry = first.local_entries[0]
+            changed = CommandEntry("acronym", {"short": "ABC", "long": "different"}, uid=entry.uid)
+            for unsafe in ([entry, entry], [changed]):
+                save_database(legacy, unsafe)
+                with self.assertRaises(WorkspaceError):
+                    import_legacy_database(root, self.first, again.revision, legacy)
+                self.assertEqual(load_workspace(root, self.first).revision, again.revision)
+            with self.assertRaises(WorkspaceError):
+                save_local_entries(root, self.first, again.revision, [entry, entry])
+            self.assertEqual(load_workspace(root, self.first).revision, again.revision)
+
+    def test_conflict_id_survives_unrelated_deletion_and_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = create_workspace(root, self.first, self.profile, display_name="Peter")
+            keep = CommandEntry("acronym", {"short": "B", "long": "mine"})
+            save_local_entries(root, self.first, first.revision, [
+                CommandEntry("acronym", {"short": "A", "long": "unrelated"}), keep,
+            ])
+            second = join_workspace(root, self.second, display_name="Alex")
+            conflict = save_local_entries(root, self.second, second.revision, [
+                CommandEntry("acronym", {"short": "B", "long": "theirs"}),
+            ])
+            before = conflict.conflicts[0].conflict_id
+            deleted = save_local_entries(root, self.first, conflict.revision, [keep])
+            self.assertEqual(deleted.conflicts[0].conflict_id, before)
+            renamed = rename_participant(root, self.first, deleted.revision, "Aaron")
+            self.assertEqual(renamed.conflicts[0].conflict_id, before)
+
     def test_output_is_not_rewritten_when_content_is_identical(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "entries.tex"

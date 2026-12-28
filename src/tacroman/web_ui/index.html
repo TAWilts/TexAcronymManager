@@ -103,6 +103,18 @@
     </section>
     <footer id="status" class="statusbar" aria-live="polite" data-text="loading">Loading…</footer>
   </main>
+  <dialog id="action-dialog" class="info-dialog" aria-labelledby="action-title" aria-describedby="action-message">
+    <form method="dialog">
+      <header class="dialog-header"><h2 id="action-title"></h2></header>
+      <p class="info-content" id="action-message"></p>
+      <input id="action-input" class="field-control" aria-labelledby="action-message" autocomplete="off" hidden>
+      <div class="dialog-actions">
+        <button id="action-cancel" class="button secondary" type="button" data-text="cancel" autofocus>Cancel</button>
+        <button id="action-alternate" class="button secondary" type="button" hidden></button>
+        <button id="action-accept" class="button" type="submit" value="accept"></button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="info-dialog" class="info-dialog">
     <form method="dialog">
       <header class="dialog-header">

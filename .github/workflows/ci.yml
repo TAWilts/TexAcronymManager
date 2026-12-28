@@ -37,10 +37,8 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   development-build:
-    # This is deliberately not a GitHub Release. It creates a temporary,
-    # downloadable development build for every successful push to the default branch.
-    name: Windows development build
-    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    name: Windows x64 package and WebView2 smoke test
+    if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     needs: test
     runs-on: windows-latest
 
@@ -52,57 +50,16 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          architecture: x64
 
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e .
-          python -m pip install "pyinstaller>=6,<7"
-
-      - name: Build the Windows app
-        run: >
-          python -m PyInstaller --noconfirm --clean --windowed
-          --name TAcroMan --paths src --collect-data tacroman run.py
-
-      - name: Smoke-test the bundled application
+      - name: Build, extract and launch the Windows package
         shell: pwsh
-        run: |
-          $appDirectory = Join-Path $PWD "dist\TAcroMan"
-          $executable = Join-Path $appDirectory "TAcroMan.exe"
-          if (-not (Test-Path $executable)) {
-            throw "PyInstaller did not create TAcroMan.exe."
-          }
-
-          $profiles = Get-ChildItem -Path $appDirectory -Recurse -File -Filter "profiles.json" |
-            Where-Object { $_.FullName -match '[\\/]tacroman[\\/]defaults[\\/]profiles\.json$' }
-          if (@($profiles).Count -lt 1) {
-            throw "The built application does not contain its bundled profiles.json file."
-          }
-
-          # --help exits before creating the WebView, so it is safe on a
-          # headless CI runner and still proves that the EXE can start.
-          $process = Start-Process -FilePath $executable -ArgumentList "--help" -Wait -PassThru
-          if ($process.ExitCode -ne 0) {
-            throw "TAcroMan.exe --help exited with code $($process.ExitCode)."
-          }
-
-      - name: Create development ZIP
-        id: package
-        shell: pwsh
-        run: |
-          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-          $archiveName = "TAcroMan-dev-$shortSha-windows.zip"
-          $packageRoot = Join-Path $PWD "package\TAcroMan"
-          New-Item -ItemType Directory -Force -Path $packageRoot | Out-Null
-          Copy-Item -Path (Join-Path $PWD "dist\TAcroMan\*") -Destination $packageRoot -Recurse -Force
-          Copy-Item -Path README.md, LICENSE -Destination $packageRoot -Force
-          Compress-Archive -Path $packageRoot -DestinationPath (Join-Path $PWD "package\$archiveName") -Force
-          "archive_name=$archiveName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        run: ./scripts/build_windows.ps1 -Version "dev-$($env:GITHUB_SHA.Substring(0, 7))"
 
       - name: Upload development build
         uses: actions/upload-artifact@v4
         with:
           name: TAcroMan-development-${{ github.sha }}
-          path: package/${{ steps.package.outputs.archive_name }}
+          path: package/TAcroMan-dev-*-windows-x64.zip
           if-no-files-found: error
           retention-days: 14

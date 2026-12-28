@@ -8,9 +8,13 @@ import {
   createWorkspace,
   DEFAULT_WORKSPACE_PROFILE,
   joinWorkspace,
+  legacyEntries,
   loadWorkspace,
+  mergeLegacyEntries,
+  previewLocalEntries,
   renameParticipant,
   saveLocalEntries,
+  withoutLocalEntry,
   WorkspaceConflictError,
   WorkspaceError,
 } from "../src/workspace";
@@ -86,6 +90,77 @@ test("rejects stale writes and never rewrites a foreign fragment", async () => {
       saveLocalEntries(root, firstId, first.revision, []),
       WorkspaceConflictError,
     );
+  });
+});
+
+test("deleting an earlier entry and renaming an owner preserve existing conflict IDs", async () => {
+  await temporaryWorkspace(async (root) => {
+    const local = randomUUID();
+    const other = randomUUID();
+    const first = await createWorkspace(root, local, DEFAULT_WORKSPACE_PROFILE, "Zoe");
+    const unaffected = { uid: "mine", commandId: "acronym", values: { short: "ABC", long: "mine" } };
+    await saveLocalEntries(root, local, first.revision, [
+      { uid: "earlier", commandId: "acronym", values: { short: "DVL", long: "log" } },
+      unaffected,
+    ]);
+    const joined = await joinWorkspace(root, other);
+    await saveLocalEntries(root, other, joined.revision, [
+      { uid: "theirs", commandId: "acronym", values: { short: "ABC", long: "theirs" } },
+    ]);
+    const workspace = await loadWorkspace(root, local);
+    const id = workspace.conflicts[0].id;
+    const remaining = withoutLocalEntry(workspace, "earlier");
+    assert.deepEqual(remaining, [unaffected]);
+    assert.equal(previewLocalEntries(workspace, remaining).conflicts[0].id, id);
+    const saved = await saveLocalEntries(root, local, workspace.revision, remaining);
+    assert.equal(saved.conflicts[0].id, id);
+    const renamed = await renameParticipant(root, local, saved.revision, "Alice");
+    assert.equal(renamed.conflicts[0].id, id);
+  });
+});
+
+test("deleting a merged entry removes only the local copy, even with matching UIDs", async () => {
+  await temporaryWorkspace(async (root) => {
+    const local = randomUUID();
+    const other = randomUUID();
+    const first = await createWorkspace(root, local, DEFAULT_WORKSPACE_PROFILE);
+    const entry = { uid: "shared", commandId: "acronym", values: { short: "DVL", long: "log" } };
+    await saveLocalEntries(root, local, first.revision, [entry]);
+    const joined = await joinWorkspace(root, other);
+    await saveLocalEntries(root, other, joined.revision, [entry]);
+    const foreign = await readFile(joined.localFragmentPath, "utf8");
+    const workspace = await loadWorkspace(root, local);
+    assert.equal(workspace.entries[0].sources.length, 2);
+    assert.throws(() => withoutLocalEntry(workspace, ""), WorkspaceError);
+    assert.throws(() => withoutLocalEntry({ ...workspace, localEntries: [entry, entry] }, entry.uid), WorkspaceError);
+    const remaining = withoutLocalEntry(workspace, entry.uid);
+    const saved = await saveLocalEntries(root, local, workspace.revision, remaining);
+    assert.equal(saved.localEntries.length, 0);
+    assert.equal(saved.entries[0].editable, false);
+    assert.throws(() => withoutLocalEntry(saved, entry.uid), WorkspaceError);
+    await assert.rejects(saveLocalEntries(root, local, workspace.revision, [entry]), WorkspaceConflictError);
+    assert.equal(await readFile(joined.localFragmentPath, "utf8"), foreign);
+  });
+});
+
+test("legacy import persists generated UIDs, skips exact local copies and rejects UID collisions", async () => {
+  await temporaryWorkspace(async (root) => {
+    const local = randomUUID();
+    const first = await createWorkspace(root, local, DEFAULT_WORKSPACE_PROFILE);
+    const record = { short: "AUV", long: "autonomous underwater vehicle" };
+    const imported = legacyEntries({ acronyms: [record] });
+    const proposed = mergeLegacyEntries(first.localEntries, imported);
+    const saved = await saveLocalEntries(root, local, first.revision, proposed);
+    assert.ok(imported[0].uid);
+    assert.deepEqual(saved.localEntries, imported);
+    assert.deepEqual(mergeLegacyEntries(saved.localEntries, legacyEntries([record])), imported);
+    assert.deepEqual(mergeLegacyEntries(saved.localEntries, imported), imported);
+    const collision = { ...record, uid: imported[0].uid, long: "changed" };
+    assert.throws(() => legacyEntries([collision, collision]), /duplicate UID/);
+    assert.throws(() => mergeLegacyEntries(saved.localEntries, legacyEntries([collision])), /overwrite/);
+    await assert.rejects(saveLocalEntries(root, local, saved.revision, [...imported, ...imported]), /duplicate UID/);
+    assert.equal((await loadWorkspace(root, local)).revision, saved.revision);
+    assert.deepEqual(withoutLocalEntry(saved, imported[0].uid), []);
   });
 });
 

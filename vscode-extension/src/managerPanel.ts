@@ -9,7 +9,7 @@ import {
   updateDesktopIntegrationState,
 } from "./desktopIntegration";
 import {
-  legacyEntries,
+  withoutLocalEntry,
   previewLocalEntries,
   renameParticipant,
   saveLocalEntries,
@@ -310,25 +310,30 @@ export class TAcroManManagerPanel implements vscode.Disposable {
     const state = await readDesktopIntegrationState();
     const installationId = installationIdFromIntegrationState(state);
     if (!workspace || !installationId) throw new Error("No TAcroMan workspace is selected.");
-    const profile = await this.activeProfile();
-    let localEntries = [...workspace.localEntries];
-    if (message.type === "saveEntry") {
+    if (workspace.revision !== message.revision || workspace.localOwner.installation_id !== installationId) {
+      throw new WorkspaceConflictError();
+    }
+    let localEntries: WorkspaceEntry[];
+    if (message.type === "deleteEntry") {
+      localEntries = withoutLocalEntry(workspace, message.uid);
+    } else {
+      localEntries = [...workspace.localEntries];
+      const profile = await this.activeProfile();
       const uid = message.entry.uid ?? randomUUID();
+      const index = localEntries.findIndex((entry) => entry.uid === uid);
+      if (message.entry.uid !== undefined && index < 0) {
+        throw new Error("The selected entry is read-only or no longer exists.");
+      }
       const candidate = { uid, commandId: message.entry.commandId, values: message.entry.values };
       const errors = validateEditorEntry(candidate, localEntries, profile);
       if (errors.length) throw new Error(errors.join("\n"));
-      const index = localEntries.findIndex((entry) => entry.uid === uid);
       if (index >= 0) localEntries[index] = candidate;
       else localEntries.push(candidate);
-    } else {
-      if (!localEntries.some((entry) => entry.uid === message.uid)) throw new Error("The selected entry is read-only or no longer exists.");
-      localEntries = localEntries.filter((entry) => entry.uid !== message.uid);
-    }
-    const existingConflicts = new Set(workspace.conflicts.map((conflict) => conflict.id));
-    const introduced = previewLocalEntries(workspace, localEntries).conflicts
-      .filter((conflict) => !existingConflicts.has(conflict.id));
-    if (introduced.length) {
-      throw new Error("An entry with the same profile key already exists with different values.");
+
+      const existingConflicts = new Set(workspace.conflicts.map((conflict) => conflict.id));
+      if (previewLocalEntries(workspace, localEntries).conflicts.some((conflict) => !existingConflicts.has(conflict.id))) {
+        throw new Error("An entry with the same profile key already exists with different values.");
+      }
     }
     await saveLocalEntries(workspace.workspacePath, installationId, message.revision, localEntries);
     this.databases.clearCache();
@@ -373,52 +378,20 @@ export class TAcroManManagerPanel implements vscode.Disposable {
           await this.postSnapshot("selection");
           break;
         }
-        case "importDatabase": {
-          const picked = await vscode.window.showOpenDialog({
-            canSelectFiles: true,
-            canSelectFolders: false,
-            canSelectMany: false,
-            filters: { "Legacy TAcroMan database": ["json"] },
-            title: "Import existing TAcroMan database",
-          });
-          if (!picked?.[0]) break;
-          const state = await readDesktopIntegrationState();
-          const installationId = installationIdFromIntegrationState(state);
-          const workspace = await this.databases.loadWorkspace();
-          if (!workspace || !installationId) throw new Error("No TAcroMan workspace is selected.");
-          const raw = JSON.parse(new TextDecoder("utf8").decode(await vscode.workspace.fs.readFile(picked[0]))) as unknown;
-          const imported = legacyEntries(raw);
-          const byUid = new Map(workspace.localEntries.map((entry) => [entry.uid, entry]));
-          for (const entry of imported) byUid.set(entry.uid, entry);
-          const proposed = [...byUid.values()];
-          const preview = previewLocalEntries(workspace, proposed);
-          const existingDuplicates = workspace.entries.reduce((count, entry) => count + Math.max(0, entry.sources.length - 1), 0);
-          const proposedDuplicates = preview.entries.reduce((count, entry) => count + Math.max(0, entry.sources.length - 1), 0);
-          const duplicateCount = Math.max(0, proposedDuplicates - existingDuplicates);
-          const conflictLabels = preview.conflicts.map((conflict) => conflict.label);
-          const decision = await vscode.window.showWarningMessage(
-            `Import ${imported.length} entries into your participant fragment?`,
-            {
-              modal: true,
-              detail: `Identical duplicates: ${duplicateCount}\nConflicts after import: ${conflictLabels.length ? conflictLabels.join(", ") : "0"}\n\nThe source file and foreign fragments will not be changed.`,
-            },
-            "Import",
-          );
-          if (decision !== "Import") break;
-          await saveLocalEntries(workspace.workspacePath, installationId, message.revision, proposed);
-          await updateDesktopIntegrationState({ legacyDatabasePath: undefined, databasePath: undefined });
-          this.databases.clearCache();
-          await this.postSnapshot("mutation");
+        case "importDatabase":
+          if (await this.databases.importLegacyDatabase(message.revision)) await this.postSnapshot("mutation");
           break;
-        }
         case "saveEntry":
         case "deleteEntry":
           await this.mutate(message);
           break;
       }
     } catch (error) {
+      if (error instanceof WorkspaceConflictError) {
+        this.databases.clearCache();
+        await this.postSnapshot("external");
+      }
       await this.postError(error);
-      if (error instanceof WorkspaceConflictError) await this.postSnapshot("external");
     }
   }
 

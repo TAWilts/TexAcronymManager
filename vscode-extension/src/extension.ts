@@ -10,7 +10,7 @@ import {
   readDesktopLauncher,
   updateDesktopIntegrationState,
 } from "./desktopIntegration";
-import { legacyEntries, previewLocalEntries, renameParticipant, saveLocalEntries } from "./workspace";
+import { renameParticipant } from "./workspace";
 import { registerTAcroManSidebar } from "./sidebar";
 import { registerCheckAcronymsCommand } from "./acronymCheckCommand";
 import { registerDatabaseWatcher } from "./databaseWatcher";
@@ -431,39 +431,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       databases.clearCache();
     }),
     vscode.commands.registerCommand("tacroman.importDatabase", async () => {
-      const picked = await vscode.window.showOpenDialog({
-        canSelectFiles: true,
-        canSelectFolders: false,
-        canSelectMany: false,
-        filters: { "Legacy TAcroMan database": ["json"] },
-        title: "Import existing TAcroMan database",
-      });
-      if (!picked?.[0]) return;
-      const workspace = await databases.loadWorkspace();
-      const state = await readDesktopIntegrationState();
-      const installationId = installationIdFromIntegrationState(state);
-      if (!workspace || !installationId) return;
-      const raw = JSON.parse(new TextDecoder("utf8").decode(await vscode.workspace.fs.readFile(picked[0]))) as unknown;
-      const imported = legacyEntries(raw);
-      const byUid = new Map(workspace.localEntries.map((entry) => [entry.uid, entry]));
-      for (const entry of imported) byUid.set(entry.uid, entry);
-      const proposed = [...byUid.values()];
-      const preview = previewLocalEntries(workspace, proposed);
-      const oldDuplicates = workspace.entries.reduce((count, entry) => count + Math.max(0, entry.sources.length - 1), 0);
-      const newDuplicates = preview.entries.reduce((count, entry) => count + Math.max(0, entry.sources.length - 1), 0);
-      const conflicts = preview.conflicts.map((conflict) => conflict.label);
-      const decision = await vscode.window.showWarningMessage(
-        `Import ${imported.length} entries into your participant fragment?`,
-        {
-          modal: true,
-          detail: `Identical duplicates: ${Math.max(0, newDuplicates - oldDuplicates)}\nConflicts after import: ${conflicts.length ? conflicts.join(", ") : "0"}\n\nThe source file and foreign fragments will not be changed.`,
-        },
-        "Import",
-      );
-      if (decision !== "Import") return;
-      await saveLocalEntries(workspace.workspacePath, installationId, workspace.revision, proposed);
-      await updateDesktopIntegrationState({ legacyDatabasePath: undefined, databasePath: undefined });
-      databases.clearCache();
+      await databases.importLegacyDatabase();
     }),
   );
 }

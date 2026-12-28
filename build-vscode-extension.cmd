@@ -21,7 +21,7 @@ pushd "%EXTENSION_DIR%" || exit /b 1
 
 echo.
 echo [1/3] Installing/updating Node dependencies...
-call npm install --no-fund --no-audit
+call npm ci --no-fund --no-audit
 if errorlevel 1 goto :failed
 
 echo.

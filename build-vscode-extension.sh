@@ -9,7 +9,7 @@ if ! command -v npm >/dev/null 2>&1; then
 fi
 
 echo "[1/3] Installing/updating Node dependencies..."
-npm install --no-fund --no-audit
+npm ci --no-fund --no-audit
 echo "[2/3] Running extension tests..."
 npm test
 echo "[3/3] Building VSIX package..."

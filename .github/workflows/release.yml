@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing GitHub Release tag to build, for example v1.0.0
+        description: Existing GitHub Release tag to build, for example v1.1.0
         required: true
         type: string
 
@@ -60,6 +60,29 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test and package the matching VS Code extension
+        working-directory: vscode-extension
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          test "$(cat VERSION)" = "$RELEASE_VERSION"
+          npm ci --no-fund --no-audit
+          npm test
+          npm run package
+          test -f "tacroman-vscode-$RELEASE_VERSION.vsix"
+
+      - name: Upload VS Code package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-vscode
+          path: vscode-extension/tacroman-vscode-${{ steps.version.outputs.version }}.vsix
+          if-no-files-found: error
+          retention-days: 30
+
   build-windows:
     name: Build Windows x64
     needs: validate
@@ -77,46 +100,11 @@ jobs:
           python-version: "3.12"
           architecture: x64
 
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e .
-          python -m pip install "pyinstaller>=6,<7"
-
-      - name: Build Windows application
-        run: >
-          python -m PyInstaller --noconfirm --clean --windowed
-          --name TAcroMan --paths src --collect-data tacroman run.py
-
-      - name: Smoke-test Windows executable
-        shell: pwsh
-        run: |
-          $appDirectory = Join-Path $PWD "dist\TAcroMan"
-          $executable = Join-Path $appDirectory "TAcroMan.exe"
-          if (-not (Test-Path -LiteralPath $executable)) {
-            throw "PyInstaller did not create TAcroMan.exe."
-          }
-          $profiles = Get-ChildItem -LiteralPath $appDirectory -Recurse -File -Filter "profiles.json" |
-            Where-Object { $_.FullName -match '[\\/]tacroman[\\/]defaults[\\/]profiles\.json$' }
-          if (@($profiles).Count -lt 1) {
-            throw "The Windows bundle does not contain the built-in profiles."
-          }
-          $process = Start-Process -FilePath $executable -ArgumentList "--help" -Wait -PassThru -WindowStyle Hidden
-          if ($process.ExitCode -ne 0) {
-            throw "TAcroMan.exe --help exited with code $($process.ExitCode)."
-          }
-
-      - name: Create Windows archive
+      - name: Build, extract and launch the Windows package
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-        run: |
-          $archiveName = "TAcroMan-$env:RELEASE_VERSION-windows-x64.zip"
-          $packageRoot = Join-Path $PWD "package\TAcroMan"
-          New-Item -ItemType Directory -Force -Path $packageRoot | Out-Null
-          Copy-Item -Path (Join-Path $PWD "dist\TAcroMan\*") -Destination $packageRoot -Recurse -Force
-          Copy-Item -LiteralPath README.md, LICENSE -Destination $packageRoot -Force
-          Compress-Archive -Path $packageRoot -DestinationPath (Join-Path $PWD "package\$archiveName") -Force
+        run: ./scripts/build_windows.ps1 -Version $env:RELEASE_VERSION
 
       - name: Upload Windows build
         uses: actions/upload-artifact@v4
@@ -160,15 +148,7 @@ jobs:
         run: |
           test -x dist/TAcroMan/TAcroMan
           test -f dist/TAcroMan/_internal/tacroman/defaults/profiles.json
-          dist/TAcroMan/TAcroMan --help
-          set +e
-          timeout 10s xvfb-run -a dist/TAcroMan/TAcroMan
-          status=$?
-          set -e
-          if [ "$status" -ne 124 ]; then
-            echo "The Linux GUI exited unexpectedly with status $status." >&2
-            exit 1
-          fi
+          timeout 60s xvfb-run -a dist/TAcroMan/TAcroMan --smoke-test
 
       - name: Create Linux archive
         env:
@@ -189,7 +169,7 @@ jobs:
           retention-days: 30
 
   publish:
-    name: Attach executables to GitHub Release
+    name: Attach desktop and VS Code packages to GitHub Release
     needs: [validate, build-windows, build-linux]
     runs-on: ubuntu-22.04
     permissions:
@@ -205,7 +185,7 @@ jobs:
 
       - name: Create SHA-256 checksums
         working-directory: package
-        run: sha256sum TAcroMan-* > SHA256SUMS.txt
+        run: sha256sum TAcroMan-* *.vsix > SHA256SUMS.txt
 
       - name: Upload assets to the published release
         env:
