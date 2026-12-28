@@ -60,7 +60,7 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
 
@@ -76,7 +76,7 @@ jobs:
           test -f "tacroman-vscode-$RELEASE_VERSION.vsix"
 
       - name: Upload VS Code package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-vscode
           path: vscode-extension/tacroman-vscode-${{ steps.version.outputs.version }}.vsix
@@ -107,7 +107,7 @@ jobs:
         run: ./scripts/build_windows.ps1 -Version $env:RELEASE_VERSION
 
       - name: Upload Windows build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-windows-x64
           path: package/TAcroMan-${{ needs.validate.outputs.version }}-windows-x64.zip
@@ -161,7 +161,7 @@ jobs:
           tar -C package -czf "package/$archive" TAcroMan
 
       - name: Upload Linux build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-linux-x64
           path: package/TAcroMan-${{ needs.validate.outputs.version }}-linux-x64.tar.gz
@@ -177,7 +177,7 @@ jobs:
 
     steps:
       - name: Download completed builds
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v7
         with:
           pattern: release-*
           path: package

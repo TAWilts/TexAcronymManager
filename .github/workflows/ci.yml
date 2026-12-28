@@ -57,7 +57,7 @@ jobs:
         run: ./scripts/build_windows.ps1 -Version "dev-$($env:GITHUB_SHA.Substring(0, 7))"
 
       - name: Upload development build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: TAcroMan-development-${{ github.sha }}
           path: package/TAcroMan-dev-*-windows-x64.zip

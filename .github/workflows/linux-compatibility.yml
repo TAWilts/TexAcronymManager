@@ -11,7 +11,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install GUI dependencies
         run: |
           sudo apt-get update
@@ -25,7 +25,9 @@ jobs:
         run: .venv-linux/bin/python -c "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('WebKit2', '4.1'); from gi.repository import Gtk, WebKit2"
       - name: Run Python tests
         run: .venv-linux/bin/python -m unittest discover -s tests -v
-      - uses: actions/setup-node@v4
+      - name: Launch the desktop UI with a temporary workspace
+        run: timeout 60s xvfb-run -a .venv-linux/bin/python -m tacroman --smoke-test
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
       - name: Run VS Code extension tests
@@ -34,7 +36,7 @@ jobs:
           npm ci --no-fund --no-audit
           npm test
           npm run package
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: TAcroMan-vscode-${{ github.sha }}
           path: vscode-extension/tacroman-vscode-*.vsix

@@ -33,7 +33,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_release_assets_wait_for_both_platform_builds(self) -> None:
         self.assertIn("needs: [validate, build-windows, build-linux]", self.workflow)
-        self.assertIn("actions/download-artifact@v5", self.workflow)
+        self.assertIn("actions/download-artifact@", self.workflow)
         self.assertIn("sha256sum TAcroMan-* *.vsix > SHA256SUMS.txt", self.workflow)
         self.assertIn(
             'gh release upload "$RELEASE_TAG" package/* --clobber --repo "$GITHUB_REPOSITORY"',
