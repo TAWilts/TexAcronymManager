@@ -77,6 +77,31 @@ class WebAppTests(unittest.TestCase):
             })
             self.assertEqual(load_workspace(root / "shared", controller.installation_id).local_entries, ())
 
+    def test_delete_checks_owner_and_revision_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "shared"
+            messages = []
+            controller = WebAppController(workspace, root / "entries.tex", state_path=root / "state.json", emit=messages.append)
+            local = save_local_entries(workspace, controller.installation_id, controller.snapshot()["revision"], [
+                CommandEntry("acronym", {"short": "ABC", "long": "mine"}, uid="mine"),
+            ])
+            other = join_workspace(workspace, str(uuid4()))
+            remote = save_local_entries(workspace, other.local_owner.installation_id, other.revision, [
+                CommandEntry("acronym", {"short": "ABC", "long": "theirs"}, uid="theirs"),
+            ])
+            before = remote.local_fragment_path.read_bytes()
+            for uid, revision in (("mine", local.revision), ("theirs", remote.revision)):
+                controller.handle_message({"type": "deleteEntry", "uid": uid, "revision": revision})
+                self.assertEqual(messages[-1]["type"], "error")
+                self.assertEqual(load_workspace(workspace, controller.installation_id).revision, remote.revision)
+            controller.handle_message({"type": "deleteEntry", "uid": "mine", "revision": remote.revision})
+            after = load_workspace(workspace, controller.installation_id)
+            self.assertEqual(after.local_entries, ())
+            self.assertFalse(after.conflicts)
+            self.assertEqual(remote.local_fragment_path.read_bytes(), before)
+            self.assertIn("theirs", (root / "entries.tex").read_text(encoding="utf-8"))
+
     def test_conflicting_foreign_change_blocks_output_and_stale_save(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -121,8 +146,8 @@ class WebAppTests(unittest.TestCase):
                 "revision": initial["revision"],
                 "entry": {"commandId": "acronym", "values": {"short": "DVL", "long": "log"}},
             })
-            self.assertEqual(messages[-2]["type"], "error")
-            self.assertEqual(messages[-1]["reason"], "external")
+            self.assertEqual(messages[-2]["reason"], "external")
+            self.assertEqual(messages[-1]["type"], "error")
 
     def test_new_local_change_that_would_create_conflict_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -199,7 +199,7 @@ def _fragment(path: Path, workspace_id: str) -> tuple[FragmentOwner, list[Comman
         command_id = record.get("command_id")
         values = record.get("values")
         if (
-            not isinstance(uid, str) or not uid
+            not isinstance(uid, str) or not uid.strip()
             or not isinstance(command_id, str) or not command_id
             or not isinstance(values, dict)
             or not all(isinstance(key, str) and isinstance(value, str) for key, value in values.items())
@@ -319,8 +319,11 @@ def _merge_sources(
             )
             continue
         label = _primary_label(ordered[0].entry, profile)
+        # Filenames and positions can change when a participant is renamed or
+        # removes an unrelated entry. Keep conflict identity stable across hosts.
+        members = sorted((source.owner.installation_id, source.entry.uid) for source in ordered)
         digest = sha256(
-            "\0".join(source.marker for source in ordered).encode("utf-8")
+            json.dumps(members, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         ).hexdigest()[:16]
         conflicts.append(WorkspaceConflict(digest, label, tuple(ordered), local_uids))
 
@@ -434,7 +437,18 @@ def fragment_filename(owner: FragmentOwner) -> str:
     return f"{_safe_display_name(owner.display_name)}_{owner.suffix}.tacroman.json"
 
 
+def _validate_uids(entries: list[CommandEntry]) -> None:
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry.uid, str) or not entry.uid.strip():
+            raise WorkspaceError("An entry is missing its UID.")
+        if entry.uid in seen:
+            raise WorkspaceError(f"The entries contain the duplicate UID {entry.uid}.")
+        seen.add(entry.uid)
+
+
 def _fragment_payload(workspace_id: str, owner: FragmentOwner, entries: list[CommandEntry]) -> dict[str, object]:
+    _validate_uids(entries)
     return {
         "format": FRAGMENT_FORMAT,
         "format_version": FORMAT_VERSION,
@@ -563,6 +577,24 @@ def rename_participant(
     return load_workspace(workspace_path, installation_id)
 
 
+def merge_legacy_entries(
+    local: tuple[CommandEntry, ...], imported: list[CommandEntry],
+) -> list[CommandEntry]:
+    """Preserve existing UIDs, including on re-import of data without IDs."""
+    _validate_uids(imported)
+    by_uid = {entry.uid: entry for entry in local}
+    contents = {_entry_values(entry) for entry in local}
+    for entry in imported:
+        existing = by_uid.get(entry.uid)
+        content = _entry_values(entry)
+        if existing is not None and _entry_values(existing) != content:
+            raise WorkspaceError(f"Import would overwrite a different local entry with UID {entry.uid}.")
+        if content not in contents:
+            by_uid[entry.uid] = entry
+            contents.add(content)
+    return list(by_uid.values())
+
+
 def import_legacy_database(
     workspace_path: Path,
     installation_id: str,
@@ -570,11 +602,8 @@ def import_legacy_database(
     database_path: Path,
 ) -> WorkspaceSnapshot:
     current = load_workspace(workspace_path, installation_id)
-    imported = load_database(database_path)
-    by_uid = {entry.uid: entry for entry in current.local_entries}
-    for entry in imported:
-        by_uid[entry.uid] = entry
-    return save_local_entries(workspace_path, installation_id, expected_revision, list(by_uid.values()))
+    entries = merge_legacy_entries(current.local_entries, load_database(database_path))
+    return save_local_entries(workspace_path, installation_id, expected_revision, entries)
 
 
 def write_output_if_changed(path: Path, content: str) -> bool:

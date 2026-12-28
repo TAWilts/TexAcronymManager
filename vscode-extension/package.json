@@ -2,7 +2,7 @@
   "name": "tacroman-vscode",
   "displayName": "TAcroMan",
   "description": "Smart LaTeX acronym completion, shared multiuser workspaces, conflict handling, and interactive replacement.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": "tawilts",
   "license": "MIT",
   "engines": {

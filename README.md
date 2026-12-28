@@ -134,20 +134,26 @@ Download the archive for your system from the
 
 Extract the archive and start `TAcroMan/TAcroMan.exe` on Windows or
 `TAcroMan/TAcroMan` on Linux. The packaged application does not require a
-separate Python installation. The Windows window uses the Microsoft Edge
-WebView2 Runtime.
+separate Python installation. Windows requires the Microsoft Edge WebView2
+Runtime. Since 1.1.0, the Windows app ships as a single executable that extracts
+its dependencies at launch. Start it once from its permanent location so the
+VS Code extension can find it.
 
-The release also contains `SHA256SUMS.txt` so the downloaded archive can be
-verified.
+**Windows startup problems with older downloads**
 
-> GitHub Packages is intended for package registries rather than general desktop
-> archives. The current Windows and Linux executables are therefore published as
-> release assets, which provides a direct and versioned download location.
+Windows can mark DLLs extracted from a downloaded ZIP as coming from the
+Internet. This can prevent .NET from loading `Python.Runtime.dll` or
+`Microsoft.Web.WebView2.Core.dll` (error `0x80131515`). Check the source
+and compare the ZIP's SHA-256 hash with the release's `SHA256SUMS.txt` first.
+For a trusted archive, open the ZIP's **Properties**, select **Unblock**
+(**Zulassen**) if offered, and extract it again to a fresh folder. Keep your
+workspace and local state separate from the application files.
 
 ### VS Code extension
 
-Open the Extensions view in Visual Studio Code and install the TAcroMan extension,
-or build/install the VSIX from the `vscode-extension` directory.
+In VS Code, install TAcroMan from Extensions or choose **Extensions: Install
+from VSIX...** and select `tacroman-vscode-<version>.vsix` from the same
+GitHub release (starting with 1.1.0). Reload the VS Code window when prompted.
 
 After installation:
 
@@ -173,7 +179,10 @@ TAcroMan creates and shares these files:
 
 `state.json` is the only authoritative local registration source. An old
 `entries.json` or acronym database is never reused implicitly. Import it explicitly
-with **Import Existing Database**; its original file remains unchanged.
+with **Import Existing Database**. Review the preview before importing.
+The original file remains unchanged. Re-importing identical entries preserves
+their local IDs. Duplicate IDs in the source or an ID that would overwrite a
+different local entry stop the import.
 
 ### Add the generated file to LaTeX
 
@@ -387,6 +396,26 @@ rejects stale writes. Invalid manifests, wrong workspace IDs, duplicate
 installation IDs and malformed fragments remain visible workspace errors rather
 than being silently ignored.
 
+### Deleting entries and moving to another computer
+
+The manager asks for confirmation inside the window. **Escape** cancels.
+Deleting a merged entry removes only the local copy. An identical copy from
+another participant remains visible and read-only. If the workspace changes
+while the dialog is open, review the updated entry and confirm again.
+
+A new computer normally gets its own participant ID. Changing your display
+name does not transfer ownership. When retiring a computer, back up the
+workspace and its local `~/TAcroMan/state.json`. Close both frontends on the
+old computer and stop using that installation before transferring its identity.
+
+On a fresh installation, before opening either frontend, create
+`~/TAcroMan/state.json` with just `{"version": 2, "installationId": "..."}`.
+Use the UUID from **your own** backup in place of `...`. Start the new desktop
+app and select the existing workspace. This avoids copying old launcher and
+output paths. Never replace an existing state file or synchronize it across
+active machines. If the backup has no installation ID and you have a legacy
+`entries.json`, use the explicit import instead.
+
 ## 🧪 Citation migration
 
 The citation migration tool helps update TeX projects after bibliography keys
@@ -434,11 +463,12 @@ The development version requires Python 3.10 or newer.
 
 ## 📦 Releases and downloads
 
-Every published GitHub release triggers builds for Windows x64 and Linux x64.
+Publishing a GitHub release triggers the Windows, Linux and VS Code builds.
 Artifacts are attached directly to that release:
 
 - `TAcroMan-<version>-windows-x64.zip`
 - `TAcroMan-<version>-linux-x64.tar.gz`
+- `tacroman-vscode-<version>.vsix`
 - `SHA256SUMS.txt`
 
 Download the newest version from
@@ -468,18 +498,28 @@ Run the Python test suite:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
+To reproduce the Windows build with Python 3.12 x64 on PATH and PowerShell
+7.4 or newer, run `./scripts/build_windows.ps1 -Version 1.1.0` from the repo
+root. It creates an isolated build environment, installs the hash-locked
+packages from `requirements/windows-build.txt` and runs PyInstaller. The
+script extracts the finished ZIP and starts the bundled app with
+`--smoke-test`. The app uses temporary data and must load the expected workspace
+and profile in WebView2. Find the verified ZIP in `package/`. To refresh the
+dependency lock, use the uv command in its header and review the diff.
+
 ### VS Code extension
 
 ```powershell
 cd vscode-extension
-npm.cmd install
+npm.cmd ci
 npm.cmd test
 npm.cmd run package
 ```
 
 The version is maintained in `vscode-extension/VERSION`. Packaging synchronizes
-the manifests and advances the patch version automatically if the target VSIX
-filename already exists.
+the manifests. Rebuilding the same version replaces the local VSIX without
+changing the version. Release checks compare the tag, both Python versions,
+the extension manifests and `VERSION`.
 
 ### Project layout
 

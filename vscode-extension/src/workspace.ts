@@ -165,7 +165,7 @@ function entries(raw: unknown, filePath: string): WorkspaceEntry[] {
   return raw.map((item) => {
     if (
       !isObject(item)
-      || typeof item.uid !== "string" || !item.uid
+      || typeof item.uid !== "string" || !item.uid.trim()
       || typeof item.command_id !== "string" || !item.command_id
       || !isObject(item.values)
       || Object.entries(item.values).some(([key, value]) => !key || typeof value !== "string")
@@ -296,6 +296,15 @@ function sourceMarker(source: WorkspaceSource): string {
   return `${path.basename(source.fragmentPath)}\0${String(source.entryIndex).padStart(8, "0")}\0${source.entry.uid}`;
 }
 
+// Unlike display order, conflict identity survives a participant rename or a
+// deletion earlier in the fragment. The desktop uses the same compact JSON.
+function conflictId(cluster: WorkspaceSource[]): string {
+  const identities = cluster
+    .map((source) => [source.owner.installation_id, source.entry.uid])
+    .sort(([a, x], [b, y]) => compareUtf8(a, b) || compareUtf8(x, y));
+  return createHash("sha256").update(JSON.stringify(identities)).digest("hex").slice(0, 16);
+}
+
 function labelFor(entry: WorkspaceEntry, profile: Record<string, unknown>): string {
   const command = commandDefinitions(profile).get(entry.commandId);
   if (command) {
@@ -362,7 +371,7 @@ function mergeSources(
       continue;
     }
     conflicts.push({
-      id: createHash("sha256").update(cluster.map(sourceMarker).join("\0")).digest("hex").slice(0, 16),
+      id: conflictId(cluster),
       label: labelFor(cluster[0].entry, profile),
       localUids: local.map((source) => source.entry.uid),
       variants: cluster.map((source) => ({ ...source, editable: source.owner.installation_id === installationId })),
@@ -398,7 +407,7 @@ async function atomicWriteJson(filePath: string, payload: unknown): Promise<void
   await rename(temporary, filePath);
 }
 
-function fragmentPayload(workspaceId: string, fragmentOwner: WorkspaceOwner, fragmentEntries: WorkspaceEntry[]): unknown {
+function fragmentPayload(workspaceId: string, fragmentOwner: WorkspaceOwner, fragmentEntries: WorkspaceEntry[]) {
   return {
     format: FRAGMENT_FORMAT,
     format_version: FORMAT_VERSION,
@@ -572,8 +581,19 @@ export async function saveLocalEntries(
 ): Promise<WorkspaceSnapshot> {
   const current = await loadWorkspace(workspacePath, installationId);
   if (current.revision !== expectedRevision) throw new WorkspaceConflictError();
-  await atomicWriteJson(current.localFragmentPath, fragmentPayload(current.workspaceId, current.localOwner, localEntries));
+  const fragment = fragmentPayload(current.workspaceId, current.localOwner, localEntries);
+  // Validate before replacing the last good fragment, including UID uniqueness.
+  entries(fragment.payload.entries, current.localFragmentPath);
+  await atomicWriteJson(current.localFragmentPath, fragment);
   return loadWorkspace(workspacePath, installationId);
+}
+
+export function withoutLocalEntry(workspace: WorkspaceSnapshot, uid: string): WorkspaceEntry[] {
+  const remaining = workspace.localEntries.filter((entry) => entry.uid !== uid);
+  if (!uid.trim() || workspace.localEntries.length - remaining.length !== 1) {
+    throw new WorkspaceError("The selected entry is read-only, ambiguous or no longer exists.");
+  }
+  return remaining;
 }
 
 export async function saveWorkspaceProfile(
@@ -626,15 +646,37 @@ export function legacyEntries(raw: unknown): WorkspaceEntry[] {
         ? raw.acronyms
         : null;
   if (!records) throw new WorkspaceError("The selected legacy database does not contain entries.");
-  return records.flatMap((item): WorkspaceEntry[] => {
-    if (!isObject(item)) return [];
+  const seen = new Set<string>();
+  return records.map((item): WorkspaceEntry => {
+    if (!isObject(item)) throw new WorkspaceError("The selected legacy database contains an invalid entry.");
+    const uid = typeof item.uid === "string" && item.uid.trim() ? item.uid : randomUUID();
+    if (seen.has(uid)) throw new WorkspaceError(`The selected legacy database contains the duplicate UID ${uid}.`);
+    seen.add(uid);
     const storedValues = isObject(item.values)
       ? values(item.values)
       : values({ short: item.short, long: item.long, category: item.category, note: item.note });
-    return [{
-      uid: typeof item.uid === "string" && item.uid ? item.uid : randomUUID(),
+    return {
+      uid,
       commandId: typeof item.command_id === "string" && item.command_id ? item.command_id : "acronym",
       values: storedValues,
-    }];
+    };
   });
+}
+
+export function mergeLegacyEntries(local: WorkspaceEntry[], imported: WorkspaceEntry[]): WorkspaceEntry[] {
+  const byUid = new Map(local.map((entry) => [entry.uid, entry]));
+  const contents = new Set(local.map(exactContent));
+  for (const entry of imported) {
+    const existing = byUid.get(entry.uid);
+    const content = exactContent(entry);
+    if (existing && exactContent(existing) !== content) {
+      throw new WorkspaceError(`Import would overwrite a different local entry with UID ${entry.uid}.`);
+    }
+    // Older databases can lack UIDs. Keep the existing local UID on re-import.
+    if (!contents.has(content)) {
+      byUid.set(entry.uid, entry);
+      contents.add(content);
+    }
+  }
+  return [...byUid.values()];
 }

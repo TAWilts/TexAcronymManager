@@ -1,5 +1,16 @@
 # Change Log
 
+## 1.1.0
+
+- Show confirmation and input dialogs inside the manager so they work in
+  restricted VS Code webviews. Escape cancels the action.
+- Confirm the selected entry and delete only the local copy. Reject stale
+  requests and keep any remaining foreign copies visible.
+- Keep conflict IDs stable across participant renames and unrelated deletions.
+- Preserve local IDs on repeated legacy imports and reject duplicate or
+  conflicting IDs before writing a fragment.
+- Package the extension with the matching desktop release version.
+
 ## 1.0.0
 
 - Replace the single shared database file with multiuser workspace folders and

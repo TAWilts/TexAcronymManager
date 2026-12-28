@@ -19,7 +19,9 @@
 
   const elements = {};
   let snapshot = null;
-  let selectedUid = null;
+  let selectedEntry = null;
+  let pendingDelete = null;
+  let deciding = false;
   let draftCommandId = null;
   let dirty = false;
   let deferredSnapshot = null;
@@ -27,7 +29,6 @@
   let profileEditorState = null;
   let citationState = null;
   let auditState = null;
-  let conflictDraft = null;
   let promptedLegacyPath = null;
 
   const texts = {
@@ -78,7 +79,12 @@
       key: "Key", author: "Author", file: "File", line: "Line", excerpt: "Excerpt",
       noResults: "No results", invalidJson: "The command schema is not valid JSON.",
       importConfirm: "Import acronym definitions from a TeX file?",
-      replaceConfirm: "Replace the existing entries? Choose Cancel to merge new acronyms instead.",
+      cancel: "Cancel", discardAction: "Discard", importAction: "Import", skip: "Skip import",
+      merge: "Merge", replace: "Replace", importMode: "Merge the imported acronyms or replace all entries in your own fragment?",
+      mappingConflict: "Conflicting mappings for", deleted: "Entry deleted",
+      deleteCopy: "Only your copy will be deleted. Other copies will remain visible.",
+      copyDeleted: "Your copy was deleted. Another copy remains visible.",
+      readOnlyEntry: "Read-only. This entry belongs to another installation.",
       exitConfirm: "Close TAcroMan?",
     },
     de: {
@@ -129,7 +135,12 @@
       key: "Schlüssel", author: "Autor", file: "Datei", line: "Zeile", excerpt: "Ausschnitt",
       noResults: "Keine Ergebnisse", invalidJson: "Das Befehlsschema ist kein gültiges JSON.",
       importConfirm: "Akronymdefinitionen aus einer TeX-Datei importieren?",
-      replaceConfirm: "Vorhandene Einträge ersetzen? Mit Abbrechen werden die neuen Akronyme stattdessen zusammengeführt.",
+      cancel: "Abbrechen", discardAction: "Verwerfen", importAction: "Importieren", skip: "Import überspringen",
+      merge: "Zusammenführen", replace: "Ersetzen", importMode: "Importierte Akronyme zusammenführen oder alle Einträge im eigenen Fragment ersetzen?",
+      mappingConflict: "Widersprüchliche Zuordnungen für", deleted: "Eintrag gelöscht",
+      deleteCopy: "Nur deine Kopie wird gelöscht. Andere Kopien bleiben sichtbar.",
+      copyDeleted: "Deine Kopie wurde gelöscht. Eine weitere Kopie bleibt sichtbar.",
+      readOnlyEntry: "Schreibgeschützt. Dieser Eintrag gehört zu einer anderen Installation.",
       exitConfirm: "TAcroMan schließen?",
     },
   };
@@ -178,6 +189,39 @@
     elements.infoContent.textContent = content;
     configureWindowHelp(elements.infoHelp, elements.infoHelpTooltip, helpKey);
     elements.infoDialog.showModal();
+  }
+
+  // VS Code disallows native browser prompts. Keep one modal decision at a time
+  // and never apply an answer to a snapshot that arrived while it was open.
+  async function ask(title, message, accept, { alternate, danger = false, initialValue } = {}) {
+    if (deciding) return null;
+    const { actionDialog: dialog, actionInput: input } = elements;
+    const original = snapshot;
+    const deferred = deferredSnapshot;
+    elements.actionTitle.textContent = title;
+    elements.actionMessage.textContent = message;
+    input.hidden = initialValue === undefined;
+    input.value = initialValue ?? "";
+    elements.actionAlternate.hidden = !alternate;
+    elements.actionAlternate.textContent = alternate ? text(alternate) : "";
+    elements.actionAccept.textContent = text(accept);
+    elements.actionAccept.className = danger ? "button danger" : "button";
+    dialog.returnValue = ""; // Escape must never reuse the previous response.
+    deciding = true;
+    try {
+      dialog.showModal();
+      if (!input.hidden) {
+        input.focus();
+        input.select();
+      }
+      await new Promise((resolve) => dialog.addEventListener("close", resolve, { once: true }));
+      if (snapshot !== original || deferredSnapshot !== deferred) return null;
+      if (dialog.returnValue === "accept") return accept;
+      if (dialog.returnValue === "alternate") return alternate;
+      return null;
+    } finally {
+      deciding = false;
+    }
   }
 
   function toolButton(labelKey, onClick, secondary = true) {
@@ -393,7 +437,7 @@
     backup.addEventListener("change", () => { citationState.backup = backup.checked; });
     backupLabel.append(backup, document.createTextNode(` ${text("createBackups")}`));
     const actions = el("div", "tool-actions");
-    actions.append(backupLabel, toolButton("applyMigration", () => {
+    actions.append(backupLabel, toolButton("applyMigration", async () => {
       const mapping = {};
       for (const match of citationState.matches) {
         if (!match.selected) continue;
@@ -401,13 +445,13 @@
         const newKey = (match.new_key || "").trim();
         if (!oldKey || !newKey || oldKey === newKey) continue;
         if (mapping[oldKey] && mapping[oldKey] !== newKey) {
-          window.alert(`Conflicting mappings for ${oldKey}`);
+          showInfo(text("citationToolTitle"), `${text("mappingConflict")} ${oldKey}`, "citationToolHelp");
           return;
         }
         mapping[oldKey] = newKey;
       }
-      if (!window.confirm(`${text("applyMigration")}?`)) return;
-      host.postMessage({ type: "applyCitationMigration", mapping, paths: citationState.texFiles, backup: citationState.backup !== false });
+      const request = { type: "applyCitationMigration", mapping, paths: [...citationState.texFiles], backup: citationState.backup !== false };
+      if (await ask(text("citationToolTitle"), `${text("applyMigration")}?`, "applyMigration")) host.postMessage(request);
     }, false));
     elements.toolBody.append(actions, el("div", "tool-status", citationState.result || ""));
   }
@@ -508,19 +552,14 @@
     return Object.values(entry.values).find((value) => value && value !== primary) || "";
   }
 
-  function currentEntry() {
-    return conflictDraft || snapshot?.entries.find((entry) => entry.uid === selectedUid) || null;
-  }
-
   function confirmDiscard() {
-    return !dirty || window.confirm(text("discard"));
+    return ask(text("unsaved"), text("discard"), "discardAction", { danger: true });
   }
 
-  function selectEntry(uid) {
-    if (uid === selectedUid || !confirmDiscard()) return;
-    selectedUid = uid;
-    conflictDraft = null;
-    draftCommandId = snapshot.entries.find((entry) => entry.uid === uid)?.commandId || null;
+  async function selectEntry(entry) {
+    if (entry === selectedEntry || (dirty && !await confirmDiscard())) return;
+    selectedEntry = entry;
+    draftCommandId = entry.commandId;
     dirty = false;
     renderList();
     renderForm();
@@ -541,9 +580,9 @@
       return;
     }
     for (const entry of entries) {
-      const button = el("button", `entry-row${entry.uid === selectedUid ? " selected" : ""}`);
+      const button = el("button", `entry-row${entry === selectedEntry ? " selected" : ""}`);
       button.type = "button";
-      button.addEventListener("click", () => selectEntry(entry.uid));
+      button.addEventListener("click", () => selectEntry(entry));
       const title = el("span", "entry-title", primaryValue(entry) || text("untitled"));
       const details = el("span", "entry-details", secondaryValue(entry));
       const command = commandForEntry(entry);
@@ -575,7 +614,7 @@
   function renderForm() {
     elements.formFields.replaceChildren();
     if (!snapshot) return;
-    const entry = currentEntry();
+    const entry = selectedEntry;
     const selectedCommandId = entry?.commandId || draftCommandId || snapshot.profile.commands[0]?.id;
     elements.command.replaceChildren();
     for (const command of snapshot.profile.commands) {
@@ -593,9 +632,9 @@
       elements.command.prepend(unsupported);
     }
     elements.formTitle.textContent = entry ? text("editEntry") : text("newEntry");
-    elements.formDescription.textContent = command?.description
-      || (entry ? text("unsupported") : "");
     const editable = !entry || entry.editable !== false;
+    elements.formDescription.textContent = !editable ? text("readOnlyEntry")
+      : command?.description || (entry ? text("unsupported") : "");
     elements.deleteButton.hidden = !entry || !editable;
     elements.saveButton.disabled = !command || !editable;
     elements.command.disabled = !editable;
@@ -607,10 +646,9 @@
     }
   }
 
-  function editConflictVariant(variant, focusKey = false) {
-    if (!variant?.editable || !confirmDiscard()) return;
-    conflictDraft = { ...variant, editable: true, localUid: variant.uid };
-    selectedUid = variant.uid;
+  async function editConflictVariant(variant, focusKey = false) {
+    if (!variant?.editable || (dirty && !await confirmDiscard())) return;
+    selectedEntry = { ...variant, localUid: variant.uid };
     draftCommandId = variant.commandId;
     dirty = false;
     elements.conflictDialog.close();
@@ -626,9 +664,10 @@
     }
   }
 
-  function alignConflict(conflict, target) {
+  async function alignConflict(conflict, target) {
     const local = conflict.variants.find((variant) => variant.editable);
-    if (!local || !target || !window.confirm(text("alignVariant") + "?")) return;
+    if (!local || !target || (dirty && !await confirmDiscard())) return;
+    if (!await ask(text("alignVariant") + "?", `${conflict.label} · ${target.owner}`, "alignVariant")) return;
     host.postMessage({
       type: "saveEntry",
       revision: snapshot.revision,
@@ -668,11 +707,7 @@
           changeKey.addEventListener("click", () => editConflictVariant(variant, true));
           const remove = el("button", "button danger", text("deleteOwn"));
           remove.type = "button";
-          remove.addEventListener("click", () => {
-            if (!window.confirm(text("deleteConfirm"))) return;
-            host.postMessage({ type: "deleteEntry", revision: snapshot.revision, uid: variant.uid });
-            elements.conflictDialog.close();
-          });
+          remove.addEventListener("click", () => deleteEntry(variant, true));
           actions.append(edit, changeKey, remove);
         } else if (conflict.localUids?.length) {
           const align = el("button", "button secondary", text("alignVariant"));
@@ -689,35 +724,56 @@
     if (!snapshot?.conflicts?.length) elements.conflictBody.append(el("div", "empty", text("noResults")));
   }
 
+  async function offerLegacyImport(next) {
+    const message = text("legacySetup").replace("{path}", () => next.legacyDatabasePath);
+    const answer = await ask(text("importDatabase"), message, "choose", { alternate: "skip" });
+    if (answer === "choose") host.postMessage({ type: "importDatabase", revision: next.revision });
+    if (answer === "skip") host.postMessage({ type: "dismissLegacySetup" });
+  }
+
+  function renderWorkspaceState(next) {
+    elements.outputPath.textContent = next.outputPath || text("noOutput");
+    elements.workspaceConflicts.hidden = !next.conflicts?.length && !next.workspaceError;
+    elements.workspaceConflictText.textContent = next.workspaceError
+      ? `${text("workspaceError")}: ${next.workspaceError}`
+      : (next.conflicts?.length ? `${next.conflicts.length} · ${text("conflictCount")}` : "");
+    elements.openConflicts.hidden = !next.conflicts?.length;
+  }
+
   function applySnapshot(next, reason) {
-    if (dirty && reason === "external" && snapshot?.revision !== next.revision) {
+    const sameWorkspace = snapshot && snapshot.workspacePath === next.workspacePath
+      && snapshot.fragmentPath === next.fragmentPath;
+    // A watcher can repeat the last response. Don't reset drafts, dialogs or errors.
+    const latest = dirty && deferredSnapshot || snapshot;
+    if (reason === "external" && sameWorkspace && latest.revision === next.revision && latest.language === next.language) {
+      latest.outputPath = next.outputPath;
+      renderWorkspaceState(next);
+      return;
+    }
+    if (elements.actionDialog.open) elements.actionDialog.close();
+    if (dirty && reason === "external") {
       deferredSnapshot = next;
       elements.conflict.hidden = false;
       setStatus(text("conflict"), "warning");
       return;
     }
+    const previous = selectedEntry;
+    selectedEntry = previous && sameWorkspace ? next.entries.find((entry) => previous.localUid
+      ? entry.localUid === previous.localUid : entry.uid === previous.uid) || null : null;
     snapshot = next;
+    deferredSnapshot = null;
     applyLanguage(next.language || language);
     if (next.legacyDatabasePath && promptedLegacyPath !== next.legacyDatabasePath) {
       promptedLegacyPath = next.legacyDatabasePath;
-      setTimeout(() => {
-        const prompt = text("legacySetup").replace("{path}", next.legacyDatabasePath);
-        if (window.confirm(prompt)) {
-          host.postMessage({ type: "importDatabase", revision: next.revision });
-        } else {
-          host.postMessage({ type: "dismissLegacySetup" });
-        }
-      }, 0);
+      void offerLegacyImport(next);
     }
-    conflictDraft = null;
-    deferredSnapshot = null;
     elements.conflict.hidden = true;
     elements.databasePath.textContent = next.workspacePath;
     elements.databasePath.title = next.workspacePath;
     elements.participantName.textContent = next.owner?.display_name || "";
     elements.fragmentPath.textContent = next.fragmentPath || "";
     elements.fragmentPath.title = next.fragmentPath || "";
-    elements.outputPath.textContent = next.outputPath || text("noOutput");
+    renderWorkspaceState(next);
     elements.profileSelect.replaceChildren();
     for (const profile of next.profiles || [{ id: next.profile.id, name: next.profile.name }]) {
       const option = el("option", "", profile.name);
@@ -727,25 +783,25 @@
     }
     elements.openDesktop.hidden = next.hostKind === "desktop";
     elements.desktopMenubar.hidden = next.hostKind !== "desktop";
-    elements.workspaceConflicts.hidden = !next.conflicts?.length && !next.workspaceError;
-    elements.workspaceConflictText.textContent = next.workspaceError
-      ? `${text("workspaceError")}: ${next.workspaceError}`
-      : (next.conflicts?.length ? `${next.conflicts.length} · ${text("conflictCount")}` : "");
-    elements.openConflicts.hidden = !next.conflicts?.length;
     renderConflictCenter();
-    if (selectedUid && !next.entries.some((entry) => entry.uid === selectedUid)) selectedUid = null;
-    if (selectedUid) draftCommandId = next.entries.find((entry) => entry.uid === selectedUid)?.commandId || null;
+    draftCommandId = selectedEntry?.commandId || null;
     dirty = false;
     renderList();
     renderForm();
-    if (reason === "mutation") setStatus(text("saved"), "success");
+    if (!sameWorkspace) pendingDelete = null;
+    if (reason === "mutation" && pendingDelete
+        && !next.entries.some((entry) => entry.localUid === pendingDelete.uid)
+        && !next.conflicts?.some((conflict) => conflict.localUids?.includes(pendingDelete.uid))) {
+      setStatus(text(pendingDelete.shared ? "copyDeleted" : "deleted"), "success");
+      pendingDelete = null;
+    } else if (reason === "mutation") setStatus(text("saved"), "success");
     else if (reason === "external") setStatus(text("reloaded"), "info");
     else setStatus(text("ready"), "info");
   }
 
   function saveEntry(event) {
     event.preventDefault();
-    if (!snapshot) return;
+    if (!snapshot || selectedEntry?.editable === false || pendingDelete) return;
     const values = {};
     for (const control of elements.formFields.querySelectorAll("input, textarea")) {
       values[control.name] = control.value;
@@ -754,7 +810,7 @@
       type: "saveEntry",
       revision: snapshot.revision,
       entry: {
-        uid: currentEntry()?.localUid || selectedUid || undefined,
+        uid: selectedEntry?.localUid || selectedEntry?.uid || undefined,
         commandId: elements.command.value,
         values,
       },
@@ -762,11 +818,20 @@
     setStatus(text("saving"), "info");
   }
 
-  function deleteEntry() {
-    const uid = currentEntry()?.localUid || selectedUid;
-    if (!snapshot || !uid || !window.confirm(text("deleteConfirm"))) return;
-    host.postMessage({ type: "deleteEntry", revision: snapshot.revision, uid });
+  async function deleteEntry(entry, conflict = false) {
+    if (!snapshot || !entry || entry.editable === false || pendingDelete) return;
+    const uid = entry.localUid || entry.uid;
+    if (!uid) return;
+    const revision = snapshot.revision;
+    const shared = entry.sources?.length > 1;
+    const label = [primaryValue(entry), secondaryValue(entry)].filter(Boolean).join(" — ");
+    const details = [label || text("untitled"), shared && text("deleteCopy"), dirty && text("discard")];
+    if (!await ask(text("deleteConfirm"), details.filter(Boolean).join("\n\n"),
+      conflict ? "deleteOwn" : "delete", { danger: true })) return;
+    pendingDelete = { shared, uid };
+    if (conflict) elements.conflictDialog.close();
     setStatus(text("deleting"), "info");
+    host.postMessage({ type: "deleteEntry", revision, uid });
   }
 
   function initialize() {
@@ -779,68 +844,82 @@
       "menu-exit", "menu-edit-profile", "menu-select-profiles", "menu-citation-migration", "menu-reference-audit",
       "menu-language-de", "menu-language-en", "menu-help", "menu-about", "info-dialog", "info-title", "info-content",
       "info-help", "info-help-tooltip", "tool-dialog", "tool-title", "tool-body", "tool-close", "tool-help", "tool-help-tooltip",
+      "action-dialog", "action-title", "action-message", "action-input", "action-cancel", "action-alternate", "action-accept",
     ]) elements[id.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = document.getElementById(id);
 
+    elements.actionCancel.addEventListener("click", () => elements.actionDialog.close());
+    elements.actionAlternate.addEventListener("click", () => elements.actionDialog.close("alternate"));
     elements.search.addEventListener("input", renderList);
     elements.editorForm.addEventListener("submit", saveEntry);
-    elements.command.addEventListener("change", () => {
+    elements.command.addEventListener("change", async () => {
       const nextCommandId = elements.command.value;
-      if (!confirmDiscard()) {
-        renderForm();
-        return;
+      if (dirty) {
+        elements.command.value = selectedEntry?.commandId || draftCommandId || snapshot.profile.commands[0].id;
+        if (!await confirmDiscard()) return;
       }
-      selectedUid = null;
-      conflictDraft = null;
+      selectedEntry = null;
       draftCommandId = nextCommandId;
       dirty = false;
       renderList();
       renderForm();
     });
-    elements.newButton.addEventListener("click", () => {
-      if (!confirmDiscard()) return;
-      selectedUid = null;
-      conflictDraft = null;
+    elements.newButton.addEventListener("click", async () => {
+      if (dirty && !await confirmDiscard()) return;
+      selectedEntry = null;
       draftCommandId = elements.command.value || snapshot?.profile.commands[0]?.id || null;
       dirty = false;
       renderList();
       renderForm();
       elements.formFields.querySelector("input, textarea")?.focus();
     });
-    elements.deleteButton.addEventListener("click", deleteEntry);
-    elements.selectDatabase.addEventListener("click", () => host.postMessage({ type: "selectDatabase" }));
-    elements.renameParticipant.addEventListener("click", () => {
-      const displayName = window.prompt(text("participantPrompt"), snapshot?.owner?.display_name || "");
-      if (displayName?.trim()) {
-        host.postMessage({ type: "renameParticipant", revision: snapshot?.revision, displayName: displayName.trim() });
-      }
+    elements.deleteButton.addEventListener("click", () => deleteEntry(selectedEntry));
+    function afterDiscard(action) {
+      return async () => {
+        if (!dirty || await confirmDiscard()) action();
+      };
+    }
+    elements.selectDatabase.addEventListener("click", afterDiscard(() => host.postMessage({ type: "selectDatabase" })));
+    elements.renameParticipant.addEventListener("click", async () => {
+      if (!snapshot || (dirty && !await confirmDiscard())) return;
+      const initialValue = snapshot.owner?.display_name || "";
+      if (!await ask(text("renameParticipant"), text("participantPrompt"), "save", { initialValue })) return;
+      const displayName = elements.actionInput.value.trim();
+      if (displayName) host.postMessage({ type: "renameParticipant", revision: snapshot.revision, displayName });
     });
-    elements.selectOutput.addEventListener("click", () => host.postMessage({ type: "selectOutput" }));
+    elements.selectOutput.addEventListener("click", afterDiscard(() => host.postMessage({ type: "selectOutput" })));
     elements.openDesktop.addEventListener("click", () => host.postMessage({ type: "openDesktop" }));
-    elements.menuOpenDatabase.addEventListener("click", () => host.postMessage({ type: "selectDatabase" }));
-    elements.menuNewDatabase.addEventListener("click", () => host.postMessage({ type: "newDatabase" }));
-    elements.menuImportDatabase.addEventListener("click", () => {
+    elements.menuOpenDatabase.addEventListener("click", afterDiscard(() => host.postMessage({ type: "selectDatabase" })));
+    elements.menuNewDatabase.addEventListener("click", afterDiscard(() => host.postMessage({ type: "newDatabase" })));
+    elements.menuImportDatabase.addEventListener("click", afterDiscard(() => {
       host.postMessage({ type: "importDatabase", revision: snapshot?.revision });
       setStatus(text("importing"), "info");
-    });
-    elements.menuImportTex.addEventListener("click", () => {
-      if (!window.confirm(text("importConfirm"))) return;
-      const mode = snapshot?.entries.length && window.confirm(text("replaceConfirm")) ? "replace" : "merge";
-      host.postMessage({ type: "importTex", mode, revision: snapshot?.revision });
+    }));
+    elements.menuImportTex.addEventListener("click", async () => {
+      if (!snapshot || (dirty && !await confirmDiscard())) return;
+      const hasLocalEntries = snapshot.entries.some((entry) => entry.editable !== false)
+        || snapshot.conflicts?.some((conflict) => conflict.localUids?.length);
+      const answer = hasLocalEntries
+        ? await ask(text("importTex"), text("importMode"), "replace", { alternate: "merge", danger: true })
+        : await ask(text("importTex"), text("importConfirm"), "importAction");
+      if (!answer) return;
+      host.postMessage({ type: "importTex", mode: answer === "replace" ? "replace" : "merge", revision: snapshot.revision });
       setStatus(text("importing"), "info");
     });
-    elements.menuWriteOutput.addEventListener("click", () => host.postMessage({ type: "writeOutput" }));
-    elements.menuExit.addEventListener("click", () => {
-      if (window.confirm(text("exitConfirm"))) host.postMessage({ type: "exitApp" });
+    elements.menuWriteOutput.addEventListener("click", afterDiscard(() => host.postMessage({ type: "writeOutput" })));
+    elements.menuExit.addEventListener("click", async () => {
+      if (await ask(text("exitConfirm"), dirty ? text("discard") : "", "exit", { danger: dirty })) {
+        host.postMessage({ type: "exitApp" });
+      }
     });
-    elements.menuEditProfile.addEventListener("click", () => host.postMessage({ type: "openProfileEditor" }));
-    elements.menuSelectProfiles.addEventListener("click", () => host.postMessage({
+    elements.menuEditProfile.addEventListener("click", afterDiscard(() => host.postMessage({ type: "openProfileEditor" })));
+    elements.menuSelectProfiles.addEventListener("click", afterDiscard(() => host.postMessage({
       type: "selectProfiles",
       revision: snapshot?.revision,
-    }));
+    })));
     elements.menuCitationMigration.addEventListener("click", openCitationTool);
     elements.menuReferenceAudit.addEventListener("click", openAuditTool);
-    elements.menuLanguageDe.addEventListener("click", () => host.postMessage({ type: "setLanguage", language: "de" }));
-    elements.menuLanguageEn.addEventListener("click", () => host.postMessage({ type: "setLanguage", language: "en" }));
+    elements.menuLanguageDe.addEventListener("click", afterDiscard(() => host.postMessage({ type: "setLanguage", language: "de" })));
+    elements.menuLanguageEn.addEventListener("click", afterDiscard(() => host.postMessage({ type: "setLanguage", language: "en" })));
     elements.menuHelp.addEventListener("click", () => showInfo(text("helpTitle"), text("helpText"), "generalHelpTooltip"));
     elements.menuAbout.addEventListener("click", () => showInfo("TAcroMan", text("aboutText"), "aboutHelpTooltip"));
     elements.toolClose.addEventListener("click", () => elements.toolDialog.close());
@@ -863,28 +942,29 @@
     document.addEventListener("click", (event) => {
       if (!event.target.closest(".menu")) closeMenus();
     });
-    elements.profileSelect.addEventListener("change", () => {
-      if (!confirmDiscard()) {
-        applySnapshot(snapshot, "initial");
-        return;
+    elements.profileSelect.addEventListener("change", async () => {
+      const profileId = elements.profileSelect.value;
+      if (dirty) {
+        elements.profileSelect.value = snapshot.profile.id;
+        if (!await confirmDiscard()) return;
       }
-      selectedUid = null;
+      selectedEntry = null;
       draftCommandId = null;
       dirty = false;
       host.postMessage({
         type: "selectProfile",
-        profileId: elements.profileSelect.value,
+        profileId,
         revision: snapshot?.revision,
       });
       setStatus(text("changingProfile"), "info");
     });
-    elements.reloadConflict.addEventListener("click", () => {
-      if (!deferredSnapshot || !confirmDiscard()) return;
-      selectedUid = null;
+    elements.reloadConflict.addEventListener("click", async () => {
+      if (!deferredSnapshot || (dirty && !await confirmDiscard())) return;
+      selectedEntry = null;
       dirty = false;
       applySnapshot(deferredSnapshot, "external");
     });
-    window.addEventListener("message", (event) => {
+    window.addEventListener("message", async (event) => {
       const message = event.data;
       if (message?.type === "snapshot") applySnapshot(message.snapshot, message.reason);
       if (message?.type === "importPreview") {
@@ -894,14 +974,15 @@
           .replace("{path}", message.path)
           .replace("{duplicates}", String(message.identicalDuplicates))
           .replace("{conflicts}", conflictLabel);
-        if (window.confirm(prompt)) {
+        if (await ask(text("importDatabase"), prompt, "importAction")) {
           host.postMessage({ type: "commitDatabaseImport", token: message.token, revision: message.revision });
           setStatus(text("importing"), "info");
-        } else {
+        } else if (snapshot?.revision === message.revision && !deferredSnapshot) {
           setStatus(text("ready"), "info");
         }
       }
       if (message?.type === "error") {
+        pendingDelete = null;
         setStatus(message.message, "error");
         if (elements.toolDialog.open) {
           const error = el("div", "tool-status", message.message);

@@ -429,29 +429,20 @@ To build it locally on Windows:
 .\build-vscode-extension.cmd
 ```
 
-The script automatically:
-
-1. installs/updates the Node dependencies;
-2. runs the extension tests;
-3. selects an unused extension version and builds the `.vsix` package.
+The script installs dependencies from the lock file, runs the extension tests
+and builds the VSIX.
 
 ### Package version
 
-`VERSION` is the source of truth for the next extension package. Put the
-desired release version in `vscode-extension/VERSION`, for example `0.6.9`,
-then run either build command above (or `npm run package` from
-`vscode-extension/`). The package build updates `package.json` to use that
-version.
-
-If `tacroman-vscode-0.6.9.vsix` already exists in `vscode-extension/`, the
-build automatically increases the patch number until it finds a free version:
-`0.6.9` becomes `0.6.10`, for example. It writes the selected version back to
-`VERSION`, so the file always records the last packaged version.
+Set `vscode-extension/VERSION` to the same release version as the desktop app,
+for example `1.1.0`. Run `npm run package` from `vscode-extension/` to update
+the manifests and build `tacroman-vscode-1.1.0.vsix`. Rebuilding replaces the
+previous local package without changing the version.
 
 Alternatively, from `vscode-extension/`:
 
 ```bash
-npm install
+npm ci
 npm test
 npm run package
 ```

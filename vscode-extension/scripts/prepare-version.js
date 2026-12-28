@@ -26,23 +26,9 @@ function readRequestedVersion() {
   return version;
 }
 
-function incrementPatch(version) {
-  const [major, minor, patch] = version.split('.').map(Number);
-  return `${major}.${minor}.${patch + 1}`;
-}
-
-function findAvailableVersion(requestedVersion, packageName) {
-  let version = requestedVersion;
-  while (fs.existsSync(path.join(extensionDir, `${packageName}-${version}.vsix`))) {
-    version = incrementPatch(version);
-  }
-  return version;
-}
-
 try {
-  const requestedVersion = readRequestedVersion();
+  const version = readRequestedVersion();
   const packageJson = JSON.parse(fs.readFileSync(packageFile, 'utf8'));
-  const version = findAvailableVersion(requestedVersion, packageJson.name);
 
   packageJson.version = version;
   writeIfChanged(packageFile, `${JSON.stringify(packageJson, null, 2)}\n`);
@@ -57,11 +43,7 @@ try {
     writeIfChanged(packageLockFile, `${JSON.stringify(packageLock, null, 2)}\n`);
   }
 
-  if (version === requestedVersion) {
-    console.log(`Packaging version ${version}.`);
-  } else {
-    console.log(`VSIX for ${requestedVersion} already exists; using next available version ${version}.`);
-  }
+  console.log(`Packaging version ${version}.`);
 } catch (error) {
   console.error(`ERROR: ${error.message}`);
   process.exitCode = 1;
