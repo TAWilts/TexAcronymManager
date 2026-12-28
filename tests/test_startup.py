@@ -58,6 +58,7 @@ class StartupTests(unittest.TestCase):
             self.assertTrue(result["ok"])
             self.assertEqual(result["renderer"], "edgechromium")
             self.assertTrue(result["profile"])
+            self.assertEqual(webview.create_window.call_args.kwargs["minimized"], sys.platform == "win32")
             api = webview.create_window.call_args.kwargs["js_api"]
             self.assertFalse(api._controller.workspace_path.exists())
             self.assertFalse(api._controller.state_path.exists())

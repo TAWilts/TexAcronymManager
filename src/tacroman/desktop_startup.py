@@ -124,7 +124,8 @@ def run_smoke_test(create_desktop: Callable[..., tuple[Any, Any, Any]]) -> None:
             root = Path(directory).resolve()
             workspace = root / "workspace"
             webview, window, api = create_desktop(
-                minimized=True,
+                # WebKitGTK needs a mapped window on Xvfb, which has no window manager.
+                minimized=sys.platform == "win32",
                 workspace_path=workspace,
                 output_path=root / "entries.tex",
                 state_path=root / "state.json",
