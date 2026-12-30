@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { readFile, readdir } from "node:fs/promises";
+import * as path from "node:path";
 import * as vscode from "vscode";
 import { DatabaseManager } from "./databaseManager";
 import { EditorProfile, editorProfileFromRaw, validateEditorEntry } from "./editorModel";
 import {
-  installationIdFromIntegrationState,
+  checkSelection, checkWritable, readOnlyOnDevice,
   outputPathFromIntegrationState,
   readDesktopIntegrationState,
   updateDesktopIntegrationState,
@@ -16,7 +18,7 @@ import {
   saveWorkspaceProfile,
   WorkspaceConflictError,
   WorkspaceEntry,
-  WorkspaceOwner,
+  WorkspaceOwner, WorkspaceSnapshot,
 } from "./workspace";
 
 type SnapshotReason = "initial" | "mutation" | "external" | "selection";
@@ -28,6 +30,8 @@ interface ManagerSnapshot {
   fragmentPath: string;
   outputPath?: string;
   legacyDatabasePath?: string;
+  legacyFiles: string[];
+  readOnly: boolean;
   revision: string;
   entries: Array<WorkspaceEntry & { localUid?: string; editable: boolean; sources: Array<Record<string, unknown>> }>;
   conflicts: Array<Record<string, unknown>>;
@@ -39,9 +43,13 @@ interface ManagerSnapshot {
   profiles: Array<{ id: string; name: string }>;
 }
 
-interface SaveEntryMessage {
-  type: "saveEntry";
+interface Actor {
+  actorId: string;
   revision: string;
+}
+
+interface SaveEntryMessage extends Actor {
+  type: "saveEntry";
   entry: {
     uid?: string;
     commandId: string;
@@ -49,17 +57,17 @@ interface SaveEntryMessage {
   };
 }
 
-interface DeleteEntryMessage {
+interface DeleteEntryMessage extends Actor {
   type: "deleteEntry";
-  revision: string;
   uid: string;
 }
 
 type ManagerMessage =
   | { type: "ready" | "selectDatabase" | "selectOutput" | "openDesktop" | "dismissLegacySetup" }
-  | { type: "selectProfile"; profileId: string; revision: string }
-  | { type: "renameParticipant"; revision: string; displayName: string }
-  | { type: "importDatabase"; revision: string }
+  | (Actor & { type: "selectProfile"; profileId: string })
+  | (Actor & { type: "renameParticipant"; displayName: string })
+  | (Actor & { type: "importDatabase" })
+  | (Partial<Actor> & { type: "chooseParticipant" | "selectWorkspaceFile" })
   | SaveEntryMessage
   | DeleteEntryMessage;
 
@@ -85,24 +93,29 @@ function managerMessage(raw: unknown): ManagerMessage | undefined {
   if (["ready", "selectDatabase", "selectOutput", "openDesktop", "dismissLegacySetup"].includes(raw.type)) {
     return { type: raw.type as "ready" | "selectDatabase" | "selectOutput" | "openDesktop" | "dismissLegacySetup" };
   }
-  if (raw.type === "selectProfile" && typeof raw.profileId === "string" && typeof raw.revision === "string") {
-    return { type: "selectProfile", profileId: raw.profileId, revision: raw.revision };
+  // Startup can be awaiting a first participant, with no snapshot to bind yet.
+  if ((raw.type === "chooseParticipant" || raw.type === "selectWorkspaceFile") &&
+      raw.revision === undefined && raw.actorId === undefined) return { type: raw.type };
+  if (typeof raw.revision !== "string" || typeof raw.actorId !== "string") return undefined;
+  const actor = { actorId: raw.actorId, revision: raw.revision };
+  if (raw.type === "selectProfile" && typeof raw.profileId === "string") {
+    return { type: "selectProfile", profileId: raw.profileId, ...actor };
   }
-  if (raw.type === "renameParticipant" && typeof raw.revision === "string" && typeof raw.displayName === "string") {
-    return { type: "renameParticipant", revision: raw.revision, displayName: raw.displayName };
+  if (raw.type === "renameParticipant" && typeof raw.displayName === "string") {
+    return { type: "renameParticipant", displayName: raw.displayName, ...actor };
   }
-  if (raw.type === "importDatabase" && typeof raw.revision === "string") {
-    return { type: "importDatabase", revision: raw.revision };
+  if (raw.type === "importDatabase" || raw.type === "chooseParticipant" || raw.type === "selectWorkspaceFile") {
+    return { type: raw.type, ...actor };
   }
-  if (raw.type === "deleteEntry" && typeof raw.revision === "string" && typeof raw.uid === "string") {
-    return { type: "deleteEntry", revision: raw.revision, uid: raw.uid };
+  if (raw.type === "deleteEntry" && typeof raw.uid === "string") {
+    return { type: "deleteEntry", uid: raw.uid, ...actor };
   }
-  if (raw.type === "saveEntry" && typeof raw.revision === "string" && isObject(raw.entry)) {
+  if (raw.type === "saveEntry" && isObject(raw.entry)) {
     const values = stringRecord(raw.entry.values);
     if (typeof raw.entry.commandId !== "string" || !values) return undefined;
     return {
       type: "saveEntry",
-      revision: raw.revision,
+      ...actor,
       entry: {
         uid: typeof raw.entry.uid === "string" ? raw.entry.uid : undefined,
         commandId: raw.entry.commandId,
@@ -119,7 +132,7 @@ export class TAcroManManagerPanel implements vscode.Disposable {
   static async show(context: vscode.ExtensionContext, databases: DatabaseManager): Promise<void> {
     if (this.current) {
       this.current.panel.reveal(vscode.ViewColumn.Active);
-      void this.current.postSnapshot("initial");
+      void this.current.postSnapshot("external");
       return;
     }
 
@@ -196,62 +209,60 @@ export class TAcroManManagerPanel implements vscode.Disposable {
     }, 200);
   }
 
-  private async availableRawProfiles(): Promise<Record<string, unknown>[]> {
+  private async availableRawProfiles(
+    workspace: WorkspaceSnapshot,
+  ): Promise<{ profiles: Record<string, unknown>[]; warning?: string }> {
     const uri = vscode.Uri.joinPath(this.context.extensionUri, "assets", "webview", "default-profiles.json");
     const content = new TextDecoder("utf-8").decode(await vscode.workspace.fs.readFile(uri));
     const raw = JSON.parse(content) as unknown;
-    if (!Array.isArray(raw)) throw new Error("The bundled TAcroMan profiles are invalid.");
+    if (!Array.isArray(raw)) throw new Error("The bundled TAcroMan LaTeX profiles are invalid.");
     const merged = new Map<string, Record<string, unknown>>();
     for (const item of raw) {
       if (isObject(item) && typeof item.id === "string") merged.set(item.id, item);
     }
-    const workspace = await this.databases.loadWorkspace();
-    if (workspace && typeof workspace.profile.id === "string") merged.set(workspace.profile.id, workspace.profile);
-    return [...merged.values()];
+    const filename = path.join(workspace.workspacePath, "tacroman-render-profiles.json");
+    let warning: string | undefined;
+    try {
+      const library = JSON.parse(await readFile(filename, "utf8")) as unknown;
+      if (!Array.isArray(library) || !library.every((item) =>
+        isObject(item) && typeof item.id === "string" && editorProfileFromRaw(item)
+      )) throw new Error("Expected a list of LaTeX profiles.");
+      for (const item of library) merged.set(item.id, item);
+    } catch (error) {
+      // An optional broken profile library must not block opening participants.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        warning = `${path.basename(filename)}: ${error instanceof Error ? error.message : String(error)}`;
+      }
+    }
+    if (typeof workspace.profile.id === "string") merged.set(workspace.profile.id, workspace.profile);
+    return { profiles: [...merged.values()], warning };
   }
 
-  private async profileState(): Promise<{
-    profile: EditorProfile;
-    profiles: Array<{ id: string; name: string }>;
-    raw: Record<string, unknown>;
-  }> {
+  private async selectProfile(profileId: string, actor: Actor): Promise<void> {
     const workspace = await this.databases.loadWorkspace();
     if (!workspace) throw new Error("No TAcroMan workspace is selected.");
-    const rawProfiles = await this.availableRawProfiles();
-    const selectedId = typeof workspace.profile.id === "string" ? workspace.profile.id : "acronym-package";
-    const selectedRaw = rawProfiles.find((item) => item.id === selectedId) ?? rawProfiles[0];
-    const profile = editorProfileFromRaw(selectedRaw);
-    if (!selectedRaw || !profile) throw new Error("No usable TAcroMan profile was found.");
-    const profiles = rawProfiles.flatMap((rawProfile) => {
-      const normalized = editorProfileFromRaw(rawProfile);
-      return normalized ? [{ id: normalized.id, name: normalized.name }] : [];
-    });
-    return { profile, profiles, raw: selectedRaw };
-  }
-
-  private async activeProfile(): Promise<EditorProfile> {
-    return (await this.profileState()).profile;
-  }
-
-  private async selectProfile(profileId: string, expectedRevision: string): Promise<void> {
-    const rawProfiles = await this.availableRawProfiles();
-    const selected = rawProfiles.find((item) => item.id === profileId);
-    if (!selected || !editorProfileFromRaw(selected)) throw new Error("The selected profile is not available.");
-    const state = await readDesktopIntegrationState();
-    const installationId = installationIdFromIntegrationState(state);
-    const workspace = await this.databases.loadWorkspace();
-    if (!workspace || !installationId) throw new Error("No TAcroMan workspace is selected.");
-    await saveWorkspaceProfile(workspace.workspacePath, installationId, expectedRevision, selected);
+    const rawProfiles = await this.availableRawProfiles(workspace);
+    const selected = rawProfiles.profiles.find((item) => item.id === profileId);
+    if (!selected || !editorProfileFromRaw(selected)) throw new Error("The selected LaTeX profile is not available.");
+    const { participantId, deviceId } = checkWritable(workspace, await readDesktopIntegrationState(), actor.revision, actor.actorId);
+    await saveWorkspaceProfile(workspace.workspacePath, participantId, workspace.revision, selected, deviceId);
     this.databases.clearCache();
   }
 
   private async snapshot(): Promise<ManagerSnapshot> {
-    const [workspace, state, profiles] = await Promise.all([
-      this.databases.loadWorkspace(),
-      readDesktopIntegrationState(),
-      this.profileState(),
+    const workspace = await this.databases.loadWorkspace();
+    if (!workspace) throw new Error(this.databases.getWorkspaceError() ?? "Use Select Workspace or Switch Participant to get started.");
+    const [state, rawProfiles, names] = await Promise.all([
+      readDesktopIntegrationState(), this.availableRawProfiles(workspace), readdir(workspace.workspacePath),
     ]);
-    if (!workspace) throw new Error("No TAcroMan workspace is selected.");
+    checkSelection(workspace, state);
+    const readOnly = readOnlyOnDevice(workspace, state);
+    const profile = editorProfileFromRaw(workspace.profile);
+    if (!profile) throw new Error("No usable TAcroMan LaTeX profile was found.");
+    const profiles = rawProfiles.profiles.flatMap((item) => {
+      const value = editorProfileFromRaw(item);
+      return value ? [{ id: value.id, name: value.name }] : [];
+    });
     return {
       hostKind: "vscode",
       language: state?.language === "de" ? "de" : "en",
@@ -259,9 +270,12 @@ export class TAcroManManagerPanel implements vscode.Disposable {
       fragmentPath: workspace.localFragmentPath,
       outputPath: outputPathFromIntegrationState(state),
       legacyDatabasePath: typeof state?.legacyDatabasePath === "string" ? state.legacyDatabasePath : undefined,
+      readOnly,
+      legacyFiles: names.filter((name) => name.toLowerCase().endsWith(".vscode.json")).sort(),
       revision: workspace.revision,
       entries: workspace.entries.map((entry) => ({
         ...entry,
+        editable: !readOnly && entry.editable,
         sources: entry.sources.map((source) => ({
           owner: source.owner.display_name,
           installationId: source.owner.installation_id,
@@ -272,7 +286,7 @@ export class TAcroManManagerPanel implements vscode.Disposable {
       conflicts: workspace.conflicts.map((conflict) => ({
         id: conflict.id,
         label: conflict.label,
-        localUids: conflict.localUids,
+        localUids: readOnly ? [] : conflict.localUids,
         variants: conflict.variants.map((source) => ({
           uid: source.entry.uid,
           commandId: source.entry.commandId,
@@ -280,15 +294,15 @@ export class TAcroManManagerPanel implements vscode.Disposable {
           owner: source.owner.display_name,
           installationId: source.owner.installation_id,
           fragment: source.fragmentPath,
-          editable: source.editable,
+          editable: !readOnly && source.editable,
         })),
       })),
       exportBlocked: workspace.exportBlocked,
       owner: workspace.localOwner,
       fragmentCount: workspace.fragmentCount,
-      workspaceError: this.databases.getWorkspaceError(),
-      profile: profiles.profile,
-      profiles: profiles.profiles,
+      workspaceError: this.databases.getWorkspaceError() ?? rawProfiles.warning,
+      profile,
+      profiles,
     };
   }
 
@@ -307,18 +321,17 @@ export class TAcroManManagerPanel implements vscode.Disposable {
 
   private async mutate(message: SaveEntryMessage | DeleteEntryMessage): Promise<void> {
     const workspace = await this.databases.loadWorkspace();
-    const state = await readDesktopIntegrationState();
-    const installationId = installationIdFromIntegrationState(state);
-    if (!workspace || !installationId) throw new Error("No TAcroMan workspace is selected.");
-    if (workspace.revision !== message.revision || workspace.localOwner.installation_id !== installationId) {
-      throw new WorkspaceConflictError();
-    }
+    if (!workspace) throw new Error("No TAcroMan workspace is selected.");
+    const { participantId, deviceId } = checkWritable(
+      workspace, await readDesktopIntegrationState(), message.revision, message.actorId,
+    );
     let localEntries: WorkspaceEntry[];
     if (message.type === "deleteEntry") {
       localEntries = withoutLocalEntry(workspace, message.uid);
     } else {
       localEntries = [...workspace.localEntries];
-      const profile = await this.activeProfile();
+      const profile = editorProfileFromRaw(workspace.profile);
+      if (!profile) throw new Error("The active LaTeX profile is invalid.");
       const uid = message.entry.uid ?? randomUUID();
       const index = localEntries.findIndex((entry) => entry.uid === uid);
       if (message.entry.uid !== undefined && index < 0) {
@@ -335,7 +348,7 @@ export class TAcroManManagerPanel implements vscode.Disposable {
         throw new Error("An entry with the same profile key already exists with different values.");
       }
     }
-    await saveLocalEntries(workspace.workspacePath, installationId, message.revision, localEntries);
+    await saveLocalEntries(workspace.workspacePath, participantId, message.revision, localEntries, deviceId);
     this.databases.clearCache();
     await this.postSnapshot("mutation");
   }
@@ -354,6 +367,12 @@ export class TAcroManManagerPanel implements vscode.Disposable {
         case "selectDatabase":
           if (await this.databases.selectDatabase()) await this.postSnapshot("selection");
           break;
+        case "chooseParticipant":
+          if (await this.databases.switchParticipant(message.revision, message.actorId)) await this.postSnapshot("selection");
+          break;
+        case "selectWorkspaceFile":
+          if (await this.databases.openWorkspaceFile(undefined, message.revision, message.actorId)) await this.postSnapshot("selection");
+          break;
         case "selectOutput":
           if (await this.databases.selectOutput()) await this.postSnapshot("selection");
           break;
@@ -364,22 +383,22 @@ export class TAcroManManagerPanel implements vscode.Disposable {
           await updateDesktopIntegrationState({ legacyDatabasePath: undefined, databasePath: undefined });
           break;
         case "selectProfile":
-          await this.selectProfile(message.profileId, message.revision);
+          await this.selectProfile(message.profileId, message);
           await this.postSnapshot("selection");
           break;
         case "renameParticipant": {
-          const state = await readDesktopIntegrationState();
-          const installationId = installationIdFromIntegrationState(state);
           const workspace = await this.databases.loadWorkspace();
-          if (!workspace || !installationId) throw new Error("No TAcroMan workspace is selected.");
-          const renamed = await renameParticipant(workspace.workspacePath, installationId, message.revision, message.displayName);
-          await updateDesktopIntegrationState({ fragmentPath: renamed.localFragmentPath });
+          if (!workspace) throw new Error("No TAcroMan workspace is selected.");
+          const state = await readDesktopIntegrationState();
+          const { participantId, deviceId } = checkWritable(workspace, state, message.revision, message.actorId);
+          const renamed = await renameParticipant(workspace.workspacePath, participantId, message.revision, message.displayName, deviceId);
+          await updateDesktopIntegrationState({ fragmentPath: renamed.localFragmentPath }, undefined, state);
           this.databases.clearCache();
           await this.postSnapshot("selection");
           break;
         }
         case "importDatabase":
-          if (await this.databases.importLegacyDatabase(message.revision)) await this.postSnapshot("mutation");
+          if (await this.databases.importLegacyDatabase(message.revision, message.actorId)) await this.postSnapshot("mutation");
           break;
         case "saveEntry":
         case "deleteEntry":

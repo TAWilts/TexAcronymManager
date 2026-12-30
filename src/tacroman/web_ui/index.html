@@ -10,22 +10,32 @@
 <body>
   <main class="app">
     <header class="topbar">
-      <div>
-        <div class="brand">
-          <h1>TAcroMan</h1>
-          <select id="profile-select" class="profile-select" aria-label="Render profile"></select>
-        </div>
-        <div class="paths">
-          <div class="path"><strong data-text="databaseLabel">Workspace:</strong> <span id="database-path" data-text="loading">Loading…</span></div>
-          <div class="path"><strong data-text="participantLabel">Participant:</strong> <span id="participant-name"></span> · <span id="fragment-path"></span></div>
-          <div class="path"><strong data-text="outputLabel">Output:</strong> <span id="output-path"></span></div>
-        </div>
-      </div>
-      <div class="toolbar">
-        <button id="select-database" class="button secondary" type="button" data-text="selectDatabase">Select workspace</button>
-        <button id="rename-participant" class="button secondary" type="button" data-text="renameParticipant">Rename participant</button>
-        <button id="select-output" class="button secondary" type="button" data-text="selectOutput">Select output</button>
+      <div class="brand">
+        <h1>TAcroMan</h1>
+        <label class="profile-label">
+          <span data-text="latexProfile">LaTeX profile</span>
+          <select id="profile-select" class="profile-select"></select>
+        </label>
         <button id="open-desktop" class="button secondary" type="button" data-text="desktopApp">Desktop app</button>
+      </div>
+      <div class="paths">
+        <strong data-text="databaseLabel">Workspace:</strong>
+        <span class="path" id="database-path" data-text="loading">Loading…</span>
+        <div class="toolbar">
+          <button id="select-database" class="link-button" type="button" data-text="selectDatabase">Open folder…</button>
+          <button id="select-workspace-file" class="link-button" type="button" data-text="openWorkspaceFile">Open file…</button>
+        </div>
+        <strong data-text="participantLabel">Participant:</strong>
+        <span class="path"><b id="participant-name"></b><span id="fragment-path"></span></span>
+        <div class="toolbar">
+          <button id="switch-participant" class="button" type="button" data-text="switchParticipant">Switch participant…</button>
+          <button id="rename-participant" class="link-button" type="button" data-text="rename">Rename</button>
+        </div>
+        <strong data-text="outputLabel">Output:</strong>
+        <span class="path" id="output-path"></span>
+        <div class="toolbar">
+          <button id="select-output" class="link-button" type="button" data-text="selectOutput">Select output</button>
+        </div>
       </div>
     </header>
     <nav id="desktop-menubar" class="menubar" aria-label="Desktop application menu" hidden>
@@ -33,6 +43,7 @@
         <summary data-text="menuFile">File</summary>
         <div class="menu-popup">
           <button id="menu-open-database" type="button" data-text="openDatabase">Open workspace…</button>
+          <button id="menu-open-workspace-file" type="button" data-text="workspaceFileTitle">Open workspace file…</button>
           <button id="menu-new-database" type="button" data-text="newDatabase">New workspace…</button>
           <button id="menu-import-database" type="button" data-text="importDatabase">Import existing database…</button>
           <button id="menu-import-tex" type="button" data-text="importTex">Import TeX file…</button>
@@ -42,7 +53,7 @@
         </div>
       </details>
       <details class="menu">
-        <summary data-text="menuProfiles">Profiles</summary>
+        <summary data-text="menuProfiles">LaTeX profiles</summary>
         <div class="menu-popup">
           <button id="menu-edit-profile" type="button" data-text="editProfile">Edit active profile…</button>
           <button id="menu-select-profiles" type="button" data-text="selectProfiles">Choose profile file…</button>
@@ -79,6 +90,14 @@
         <div id="entry-list" class="entry-list" role="list"></div>
       </aside>
       <section class="editor">
+        <div class="conflict" id="participant-notice" role="status" hidden data-text="readOnlyParticipant"></div>
+        <div class="legacy-notice" id="legacy-files" hidden>
+          <details>
+            <summary id="legacy-summary"></summary>
+            <ul id="legacy-list"></ul>
+          </details>
+          <button class="link-button" id="compare-legacy" type="button" data-text="compareLegacy">Compare file…</button>
+        </div>
         <div id="workspace-conflicts" class="conflict workspace-conflicts" hidden>
           <span id="workspace-conflict-text"></span>
           <button id="open-conflicts" class="button secondary" type="button" data-text="openConflicts">Resolve conflicts</button>
@@ -103,6 +122,27 @@
     </section>
     <footer id="status" class="statusbar" aria-live="polite" data-text="loading">Loading…</footer>
   </main>
+  <dialog id="participant-dialog" class="info-dialog" aria-labelledby="participant-title">
+    <form id="participant-form">
+      <header class="dialog-header"><h2 id="participant-title" data-text="chooseParticipant">Choose a participant</h2></header>
+      <p class="info-content" id="participant-workspace"></p>
+      <p data-text="participantHelp"></p>
+      <div id="participant-options" role="radiogroup" aria-labelledby="participant-title"></div>
+      <label id="participant-name-field" class="field" hidden>
+        <span class="field-label" data-text="participantPrompt">Participant name</span>
+        <input id="participant-input" class="field-control" autocomplete="off" maxlength="48">
+      </label>
+      <p class="info-content" id="participant-warning" aria-live="polite"></p>
+      <label id="handoff-confirmation" hidden>
+        <input type="checkbox" id="handoff-checkbox">
+        <span data-text="confirmHandoff"></span>
+      </label>
+      <div class="dialog-actions">
+        <button id="participant-cancel" class="button secondary" type="button" data-text="cancel" autofocus>Cancel</button>
+        <button id="participant-accept" class="button" type="submit" disabled></button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="action-dialog" class="info-dialog" aria-labelledby="action-title" aria-describedby="action-message">
     <form method="dialog">
       <header class="dialog-header"><h2 id="action-title"></h2></header>

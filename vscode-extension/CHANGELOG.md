@@ -1,5 +1,23 @@
 # Change Log
 
+## 1.2.0
+
+- Detect a workspace in a single matching local project root when no workspace
+  is saved. Open an existing folder, manifest or participant file directly.
+- Add **TAcroMan: Open Workspace from File** and **TAcroMan: Switch Participant**
+  to the Command Palette and sidebar. The picker shows filenames and entry
+  counts, including empty participants.
+- Remember each workspace's participant separately from the local device ID.
+  Keep existing 1.1.0 participant files and use shared markers to move editing
+  between computers. Update both apps on all devices before switching.
+- Check editing access and workspace revisions before writes. After a
+  synchronized handoff, the previous device has read-only access.
+- Distinguish shared LaTeX profiles from participant selection. Load custom
+  profile lists from `tacroman-render-profiles.json`.
+- List older `*.vscode.json` files and compare legacy databases against all
+  participants. Import only new entries after confirmation and leave the
+  original file unchanged.
+
 ## 1.1.0
 
 - Show confirmation and input dialogs inside the manager so they work in

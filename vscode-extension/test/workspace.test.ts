@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import {
+  claimParticipant,
   createWorkspace,
+  DEVICE_PREFIX,
+  differentialImport,
+  inspectWorkspace,
+  MANIFEST_FILENAME,
+  saveWorkspaceProfile,
+  WRITE_LOCK,
   DEFAULT_WORKSPACE_PROFILE,
   joinWorkspace,
   legacyEntries,
@@ -40,6 +47,97 @@ test("creates one readable fragment per installation and keeps suffix on rename"
     const renamed = await renameParticipant(root, firstId, (await loadWorkspace(root, firstId)).revision, "Peter Smith");
     assert.equal(renamed.localOwner.suffix, suffix);
     assert.equal(path.basename(renamed.localFragmentPath), `Peter Smith_${suffix}.tacroman.json`);
+  });
+});
+
+test("discovers folders, manifests and participants without joining or choosing by name", async () => {
+  await temporaryWorkspace(async (root) => {
+    const id = randomUUID();
+    const first = await createWorkspace(root, id, DEFAULT_WORKSPACE_PROFILE, "Sam");
+    const saved = await saveLocalEntries(root, id, first.revision, [
+      { uid: randomUUID(), commandId: "acronym", values: { short: "ABC", long: "alpha" } },
+    ]);
+    const other = await joinWorkspace(root, randomUUID(), "Sam", saved.revision);
+    const info = await inspectWorkspace(first.localFragmentPath);
+    assert.equal(info.workspacePath, root);
+    assert.equal(info.workspaceId, other.workspaceId);
+    assert.equal(info.revision, other.revision);
+    assert.equal(info.suggestedId, id);
+    assert.equal(info.participants.find((item) => item.id === id)?.count, 1);
+    assert.equal(info.participants.find((item) => item.id !== id)?.count, 0);
+    const manifest = path.join(root, MANIFEST_FILENAME);
+    assert.equal((await inspectWorkspace(manifest)).suggestedId, undefined);
+    assert.deepEqual((await inspectWorkspace(root)).participants, other.participants);
+    await assert.rejects(joinWorkspace(root, randomUUID(), "Third", first.revision), WorkspaceConflictError);
+    assert.equal((await readdir(root)).length, 3);
+    const unrelated = path.join(root, "legacy.vscode.json");
+    await writeFile(unrelated, "{}", "utf8");
+    await assert.rejects(inspectWorkspace(unrelated), WorkspaceError);
+    await unlink(manifest);
+    await assert.rejects(inspectWorkspace(first.localFragmentPath), WorkspaceError);
+  });
+});
+
+test("device handoff invalidates old writes, including rename and profile writes", async () => {
+  await temporaryWorkspace(async (root) => {
+    const id = randomUUID();
+    const laptop = randomUUID();
+    const desktop = randomUUID();
+    const first = await createWorkspace(root, id, DEFAULT_WORKSPACE_PROFILE);
+    const entry = { uid: "1", commandId: "acronym", values: { short: "ABC", long: "alpha" } };
+    const saved = await saveLocalEntries(root, id, first.revision, [entry], laptop);
+    assert.equal(saved.participants[0].deviceId, laptop);
+    const original = await readFile(first.localFragmentPath, "utf8");
+    const taken = await claimParticipant(root, id, desktop, saved.revision);
+    assert.equal(taken.participants[0].deviceId, desktop);
+    assert.notEqual(taken.revision, saved.revision);
+    await assert.rejects(claimParticipant(root, id, laptop, saved.revision), WorkspaceConflictError);
+    await assert.rejects(saveLocalEntries(root, id, taken.revision, [], laptop), WorkspaceConflictError);
+    await assert.rejects(saveLocalEntries(root, id, taken.revision, []), WorkspaceConflictError);
+    await assert.rejects(renameParticipant(root, id, taken.revision, "Rename", laptop), WorkspaceConflictError);
+    await assert.rejects(saveWorkspaceProfile(root, id, taken.revision, first.profile, laptop), WorkspaceConflictError);
+    assert.equal(await readFile(first.localFragmentPath, "utf8"), original);
+    const lock = path.join(root, WRITE_LOCK);
+    await mkdir(lock);
+    await assert.rejects(saveLocalEntries(root, id, taken.revision, [], desktop), WorkspaceConflictError);
+    await rmdir(lock);
+    const renamed = await renameParticipant(root, id, taken.revision, "Renamed", desktop);
+    assert.equal(renamed.participants[0].deviceId, desktop);
+    const marker = path.join(root, DEVICE_PREFIX + id + ".json");
+    const conflict = marker.replace(/\.json$/, " (conflicted copy).json");
+    await writeFile(conflict, await readFile(marker));
+    await assert.rejects(inspectWorkspace(root), WorkspaceError);
+    await unlink(conflict);
+    const content = JSON.parse(await readFile(marker, "utf8"));
+    content.participant_id = randomUUID();
+    await writeFile(marker, JSON.stringify(content), "utf8");
+    await assert.rejects(inspectWorkspace(root), WorkspaceError);
+  });
+});
+
+test("differential import skips foreign identical and changed rows and ambiguous incoming variants", async () => {
+  await temporaryWorkspace(async (root) => {
+    const id = randomUUID();
+    const first = await createWorkspace(root, id, DEFAULT_WORKSPACE_PROFILE);
+    const row = (short: string, long: string, uid: string = randomUUID()) =>
+      ({ uid, commandId: "acronym", values: { short, long } });
+    const foreign = row("A", "alpha\r\nbeta");
+    await saveLocalEntries(root, id, first.revision, [foreign]);
+    const local = await joinWorkspace(root, randomUUID());
+    const fresh = row("B", "new");
+    const diff = differentialImport(local, [
+      row("A", "alpha\nbeta"), row("a", "another"), row("Z", "changed", foreign.uid),
+      fresh, row("C", "first"), row("C", "second"),
+    ]);
+    assert.deepEqual(diff.entries, [fresh]);
+    assert.deepEqual(diff.added, ["B"]);
+    assert.equal(diff.identical, 1);
+    assert.deepEqual(diff.changed, ["a", "Z", "C", "C"]);
+    assert.equal((await inspectWorkspace(root)).revision, local.revision);
+    const saved = await saveLocalEntries(root, local.localOwner.installation_id, local.revision, diff.entries);
+    assert.equal(saved.entries.length, 2);
+    assert.equal(saved.conflicts.length, 0);
+    assert.deepEqual((await loadWorkspace(root, id)).localEntries, [foreign]);
   });
 });
 

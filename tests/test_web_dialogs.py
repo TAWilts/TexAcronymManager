@@ -62,11 +62,122 @@ class WebDialogTests(unittest.TestCase):
         self.snapshot("initial")
 
     def snapshot(self, reason: str) -> None:
-        self.ui.evaluate("data => dispatchEvent(new MessageEvent('message', {data}))",
-                         {"type": "snapshot", "reason": reason, "snapshot": self.state})
+        self.receive({"type": "snapshot", "reason": reason, "snapshot": self.state})
+
+    def receive(self, message: dict) -> None:
+        self.ui.evaluate("data => dispatchEvent(new MessageEvent('message', {data}))", message)
+
+    def picker(self, **options) -> None:
+        self.receive({
+            "type": "participantPicker", "token": "pick-1", "workspacePath": "demo",
+            "participants": [
+                {"id": "p1", "name": "Sam", "count": 0, "filename": "Sam_one.tacroman.json"},
+                {"id": "p2", "name": "Alex", "count": 12, "filename": "Alex_two.tacroman.json", "otherDevice": True},
+            ], **options,
+        })
+
+    def sent(self) -> dict:
+        self.ui.wait_for_function("sent.length === 1")
+        return self.ui.evaluate("sent.shift()")
 
     def tearDown(self) -> None:
         self.assertEqual(self.errors, [])
+
+    def test_workspace_buttons_and_device_handoff(self) -> None:
+        ui = self.ui
+        self.state["owner"]["installation_id"] = "p1"
+        self.snapshot("selection")
+        self.assertIn("LaTeX-Profil", ui.inner_text(".profile-label"))
+        for button, action in (("select-database", "selectDatabase"), ("switch-participant", "chooseParticipant"),
+                               ("select-workspace-file", "selectWorkspaceFile")):
+            ui.click("#" + button)
+            self.assertEqual(self.sent(), {"type": action, "revision": "r1", "actorId": "p1"})
+        self.picker(suggestedId="p2", currentId="p1")
+        self.assertIn("12 Einträge · Alex_two.tacroman.json", ui.inner_text("#participant-options"))
+        self.assertTrue(ui.is_checked('input[value="p2"]'))
+        self.assertIn("anderen Rechner", ui.inner_text("#participant-warning"))
+        self.assertTrue(ui.is_disabled("#participant-accept"))
+        ui.check("#handoff-checkbox")
+        ui.click("#participant-accept")
+        self.assertEqual(self.sent(), {"type": "selectParticipant", "participantId": "p2", "token": "pick-1",
+                                      "actorId": "p1", "confirmHandoff": True})
+        self.state["owner"] = {"installation_id": "p2", "display_name": "Alex"}
+        self.snapshot("external")  # Same revision and path, different editing identity.
+        self.assertEqual(ui.inner_text("#participant-name"), "Alex")
+        ui.click(".entry-row")
+        ui.click("#save-button")
+        self.assertEqual(self.sent()["actorId"], "p2")
+
+    def test_first_selection_read_only_cancel_then_create(self) -> None:
+        ui = self.ui
+        self.state.update(hostKind="desktop", language="en", readOnly=True, owner={"display_name": "—"}, fragmentPath="")
+        self.snapshot("initial")
+        self.picker(required=True)
+        self.assertTrue(ui.is_disabled("#participant-accept"))
+        ui.press("#participant-cancel", "Escape")
+        self.assertEqual(self.sent(), {"type": "cancelParticipant", "token": "pick-1"})
+        self.assertIn("Read-only", ui.inner_text("#participant-notice"))
+        ui.click(".entry-row")
+        for field in ("#save-button", "#new-button", "#rename-participant", "#profile-select", "input[name=short]"):
+            self.assertTrue(ui.is_disabled(field))
+        self.assertFalse(ui.is_visible("#delete-button"))
+        ui.click("#switch-participant")
+        self.assertEqual(self.sent()["type"], "chooseParticipant")
+        self.picker(required=True)
+        ui.check('input[value="new"]')
+        ui.fill("#participant-input", "   ")
+        self.assertTrue(ui.is_disabled("#participant-accept"))
+        ui.fill("#participant-input", " Taylor  ")
+        ui.press("#participant-input", "Enter")
+        self.assertEqual(self.sent(), {"type": "selectParticipant", "token": "pick-1", "displayName": "Taylor"})
+
+    def test_cancel_switch_retains_draft_and_external_change_invalidates_picker(self) -> None:
+        ui = self.ui
+        ui.click(".entry-row")
+        ui.fill("input[name=short]", "Draft")
+        for cancel in (True, False):
+            ui.click("#switch-participant")
+            ui.click("#action-accept")
+            self.assertEqual(self.sent()["type"], "chooseParticipant")
+            self.picker()
+            ui.check('input[value="p1"]')
+            if cancel:
+                ui.click("#participant-cancel")
+            else:
+                self.state.update(readOnly=True, revision="r2")
+                self.snapshot("external")
+            self.assertFalse(ui.is_visible("#participant-dialog"))
+            self.assertEqual(self.sent()["type"], "cancelParticipant")
+            self.assertEqual(ui.input_value("input[name=short]"), "Draft")
+        self.assertTrue(ui.is_disabled("#save-button"))
+        ui.click("#reload-conflict")
+        ui.click("#action-accept")
+        ui.wait_for_selector("#participant-notice")
+        self.assertTrue(ui.is_disabled("#save-button"))
+        self.assertEqual(ui.evaluate("sent"), [])
+
+    def test_legacy_detection_and_differential_import(self) -> None:
+        ui = self.ui
+        self.state.update(language="en", hostKind="desktop")
+        self.snapshot("selection")
+        self.state["legacyFiles"] = ["old.vscode.json"]
+        self.snapshot("external")  # Adding a legacy file doesn't change the workspace revision.
+        ui.click("#legacy-summary")
+        self.assertIn("old.vscode.json", ui.inner_text("#legacy-list"))
+        ui.click("#compare-legacy")
+        self.assertEqual(self.sent(), {"type": "importDatabase", "revision": "r1"})
+        preview = {"type": "importPreview", "revision": "r1", "path": "old.vscode.json",
+                   "added": ["NEW"], "changed": ["OLD"], "importedCount": 1, "identicalDuplicates": 5, "token": "i1"}
+        self.receive(preview)
+        message = ui.inner_text("#action-message")
+        for item in ("New entries (1)", "NEW", "Different versions skipped (1)", "OLD", "Sam"):
+            self.assertIn(item, message)
+        ui.click("#action-accept")
+        self.assertEqual(self.sent(), {"type": "commitDatabaseImport", "revision": "r1", "token": "i1"})
+        self.receive(dict(preview, added=[], importedCount=0))
+        self.assertIn("No new entries", ui.inner_text("#info-content"))
+        self.assertFalse(ui.is_visible("#action-dialog"))
+        self.assertEqual(ui.evaluate("sent"), [])
 
     def test_confirm_only_once_and_delete_local_copy(self) -> None:
         ui = self.ui
