@@ -21,7 +21,9 @@ class ParticipantTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        # Windows TEMP can use an 8.3 alias for the user directory. Match the
+        # canonical paths exposed by the workspace and profile APIs.
+        self.root = Path(temporary.name).resolve()
         self.path = self.root / "shared project"
         self.state_path = self.root / "local" / "state.json"
         self.alice, self.bob = str(uuid4()), str(uuid4())
