@@ -1,10 +1,13 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, rename, rmdir, stat, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
 export const MANIFEST_FILENAME = ".tacroman-workspace.json";
 export const FRAGMENT_SUFFIX = ".tacroman.json";
+export const DEVICE_PREFIX = ".tacroman-device-";
+export const WRITE_LOCK = ".tacroman-write.lock";
+const DEVICE_FORMAT = "tacroman-device";
 const WORKSPACE_FORMAT = "tacroman-workspace";
 const FRAGMENT_FORMAT = "tacroman-fragment";
 const FORMAT_VERSION = 1;
@@ -92,6 +95,30 @@ export interface WorkspaceConflict {
   variants: Array<WorkspaceSource & { editable: boolean }>;
 }
 
+export interface WorkspaceParticipant {
+  // The v1 fragment key owner.installation_id is the durable participant ID.
+  id: string;
+  name: string;
+  filename: string;
+  count: number;
+  deviceId?: string;
+}
+
+export interface WorkspaceInfo {
+  workspacePath: string;
+  workspaceId: string;
+  participants: WorkspaceParticipant[];
+  suggestedId?: string;
+  revision: string;
+}
+
+export interface DifferentialImport {
+  entries: WorkspaceEntry[];
+  added: string[];
+  identical: number;
+  changed: string[];
+}
+
 export interface WorkspaceSnapshot {
   workspacePath: string;
   workspaceId: string;
@@ -104,6 +131,7 @@ export interface WorkspaceSnapshot {
   entries: MergedWorkspaceEntry[];
   conflicts: WorkspaceConflict[];
   fragmentCount: number;
+  participants: WorkspaceParticipant[];
   exportBlocked: boolean;
 }
 
@@ -115,8 +143,8 @@ export class WorkspaceError extends Error {
 }
 
 export class WorkspaceConflictError extends WorkspaceError {
-  constructor() {
-    super("The workspace changed outside this editor. Reload it before saving again.");
+  constructor(message = "The workspace changed outside this editor. Reload it before saving again.") {
+    super(message);
     this.name = "WorkspaceConflictError";
   }
 }
@@ -135,6 +163,7 @@ function uuid(value: unknown, label: string): string {
 async function readJson(filePath: string): Promise<{ raw: Record<string, unknown>; content: string }> {
   let content: string;
   try {
+    if (!(await lstat(filePath)).isFile()) throw new Error("Expected a regular workspace file.");
     content = await readFile(filePath, "utf8");
   } catch (error) {
     throw new WorkspaceError(`Could not read ${path.basename(filePath)}: ${error instanceof Error ? error.message : String(error)}`);
@@ -424,24 +453,33 @@ function fragmentPayload(workspaceId: string, fragmentOwner: WorkspaceOwner, fra
   };
 }
 
-export async function loadWorkspace(workspacePath: string, installationId: string): Promise<WorkspaceSnapshot> {
-  const root = path.resolve(workspacePath);
+async function readWorkspaceFiles(selectedPath: string) {
+  const selected = path.resolve(selectedPath);
+  const selection = await stat(selected).catch(() => {
+    throw new WorkspaceError(`Cannot open workspace selection ${selected}.`);
+  });
+  const filename = selection.isDirectory() ? undefined : path.basename(selected);
+  if (filename && (!selection.isFile() || (filename !== MANIFEST_FILENAME && !filename.endsWith(FRAGMENT_SUFFIX)))) {
+    throw new WorkspaceError("Select a workspace folder, .tacroman-workspace.json or a participant .tacroman.json file.");
+  }
+  const root = filename ? path.dirname(selected) : selected;
   const manifestPath = path.join(root, MANIFEST_FILENAME);
   const manifestFile = await readJson(manifestPath);
   marker(manifestFile.raw, WORKSPACE_FORMAT, manifestPath);
   const workspaceId = uuid(manifestFile.raw.workspace_id, "workspace_id");
-  if (typeof manifestFile.raw.name !== "string" || !manifestFile.raw.name.trim()) throw new WorkspaceError("The workspace manifest does not contain a workspace name.");
+  const workspaceName = manifestFile.raw.name;
+  if (typeof workspaceName !== "string" || !workspaceName.trim()) throw new WorkspaceError("The workspace manifest does not contain a workspace name.");
   utcTimestamp(manifestFile.raw.created_at, "created_at");
-  if (!isObject(manifestFile.raw.profile)) throw new WorkspaceError("The workspace manifest does not contain a usable profile.");
-  validateProfile(manifestFile.raw.profile);
-  const names = (await readdir(root)).filter((name) => name.endsWith(FRAGMENT_SUFFIX)).sort(compareUtf8);
+  const profile = manifestFile.raw.profile;
+  if (!isObject(profile)) throw new WorkspaceError("The workspace manifest does not contain a usable profile.");
+  validateProfile(profile);
+  const files = await readdir(root);
+  const names = files.filter((name) => name.endsWith(FRAGMENT_SUFFIX)).sort(compareUtf8);
   if (!names.length) throw new WorkspaceError("The workspace does not contain a participant fragment.");
   const revisionParts = [MANIFEST_FILENAME, manifestFile.content];
-  const seenOwners = new Set<string>();
-  const sources: WorkspaceSource[] = [];
-  let localFragmentPath = "";
-  let localOwner: WorkspaceOwner | undefined;
-  let localEntries: WorkspaceEntry[] = [];
+  const participants: WorkspaceParticipant[] = [];
+  const fragments = new Map<string, { owner: WorkspaceOwner; entries: WorkspaceEntry[]; fragmentPath: string }>();
+  let suggestedId: string | undefined;
   for (const name of names) {
     const filePath = path.join(root, name);
     const file = await readJson(filePath);
@@ -450,37 +488,73 @@ export async function loadWorkspace(workspacePath: string, installationId: strin
       throw new WorkspaceError(`${name} belongs to another TAcroMan workspace.`);
     }
     const fragmentOwner = owner(file.raw.owner, filePath);
+    const id = fragmentOwner.installation_id;
     if (name !== fragmentFilename(fragmentOwner)) throw new WorkspaceError(`${name} does not match its owner metadata.`);
-    if (seenOwners.has(fragmentOwner.installation_id)) {
-      throw new WorkspaceError(`Installation ${fragmentOwner.display_name} owns more than one fragment.`);
-    }
-    seenOwners.add(fragmentOwner.installation_id);
+    if (fragments.has(id)) throw new WorkspaceError(`Participant ${fragmentOwner.display_name} owns more than one fragment.`);
+    if (name === filename) suggestedId = id;
     if (!isObject(file.raw.payload) || file.raw.payload.schema_version !== 2) {
       throw new WorkspaceError(`${name} does not contain a supported entry payload.`);
     }
     const fragmentEntries = entries(file.raw.payload.entries, filePath);
     revisionParts.push(name, file.content);
-    if (fragmentOwner.installation_id === installationId) {
-      localFragmentPath = filePath;
-      localOwner = fragmentOwner;
-      localEntries = fragmentEntries;
+    // A conflicting copy after concurrent offline handoffs must not grant write access.
+    const prefix = DEVICE_PREFIX + id;
+    const deviceFile = prefix + ".json";
+    if (files.some((file) => file.startsWith(prefix) && file.endsWith(".json") && file !== deviceFile)) {
+      throw new WorkspaceError(`Conflicting device files for ${fragmentOwner.display_name}. Resolve the sync conflict first.`);
     }
-    fragmentEntries.forEach((entry, entryIndex) => sources.push({ entry, owner: fragmentOwner, fragmentPath: filePath, entryIndex }));
+    let deviceId: string | undefined;
+    if (files.includes(deviceFile)) {
+      const device = await readJson(path.join(root, deviceFile));
+      marker(device.raw, DEVICE_FORMAT, deviceFile);
+      if (device.raw.workspace_id !== workspaceId || device.raw.participant_id !== id) {
+        throw new WorkspaceError(`${deviceFile} belongs to another workspace or participant.`);
+      }
+      deviceId = uuid(device.raw.device_id, "device_id");
+      revisionParts.push(deviceFile, device.content);
+    }
+    participants.push({ id, name: fragmentOwner.display_name, filename: name, count: fragmentEntries.length, deviceId });
+    fragments.set(id, { owner: fragmentOwner, entries: fragmentEntries, fragmentPath: filePath });
   }
-  if (!localOwner || !localFragmentPath) throw new WorkspaceError("This installation does not own a fragment in the workspace.");
-  const merged = mergeSources(sources, manifestFile.raw.profile, installationId);
-  return {
-    workspacePath: root,
-    workspaceId,
-    workspaceName: typeof manifestFile.raw.name === "string" ? manifestFile.raw.name : path.basename(root),
-    profile: manifestFile.raw.profile,
+  if (filename && filename !== MANIFEST_FILENAME && !suggestedId) {
+    throw new WorkspaceError(`${filename} is not part of this workspace.`);
+  }
+  const info: WorkspaceInfo = {
+    workspacePath: root, workspaceId, participants, suggestedId,
     revision: createHash("sha256").update(revisionParts.join("\0")).digest("hex"),
-    localFragmentPath,
-    localOwner,
-    localEntries,
+  };
+  return { info, workspaceName, profile, fragments };
+}
+
+/** Discover and validate a workspace without creating a participant or claiming it. */
+export async function inspectWorkspace(selectedPath: string): Promise<WorkspaceInfo> {
+  return (await readWorkspaceFiles(selectedPath)).info;
+}
+
+export async function loadWorkspace(workspacePath: string, installationId: string): Promise<WorkspaceSnapshot> {
+  const { info, workspaceName, profile, fragments } = await readWorkspaceFiles(workspacePath);
+  const local = fragments.get(installationId);
+  if (!local) throw new WorkspaceError("This participant does not own a fragment in the workspace.");
+  const sources: WorkspaceSource[] = [];
+  for (const fragment of fragments.values()) {
+    fragment.entries.forEach((entry, entryIndex) => sources.push({
+      entry, owner: fragment.owner, fragmentPath: fragment.fragmentPath, entryIndex,
+    }));
+  }
+  const merged = mergeSources(sources, profile, installationId);
+  return {
+    workspacePath: info.workspacePath,
+    workspaceId: info.workspaceId,
+    workspaceName,
+    profile,
+    revision: info.revision,
+    participants: info.participants,
+    localFragmentPath: local.fragmentPath,
+    localOwner: local.owner,
+    localEntries: local.entries,
     entries: merged.entries,
     conflicts: merged.conflicts,
-    fragmentCount: names.length,
+    fragmentCount: fragments.size,
     exportBlocked: Boolean(merged.conflicts.length),
   };
 }
@@ -529,10 +603,7 @@ export async function createWorkspace(
 ): Promise<WorkspaceSnapshot> {
   const root = path.resolve(workspacePath);
   await mkdir(root, { recursive: true });
-  const existing = await readdir(root);
-  if (existing.includes(MANIFEST_FILENAME) || existing.some((name) => name.endsWith(FRAGMENT_SUFFIX))) {
-    throw new WorkspaceError("The selected folder already contains a TAcroMan workspace or fragments.");
-  }
+  validateProfile(profile);
   const workspaceId = randomUUID();
   const manifest = {
     format: WORKSPACE_FORMAT,
@@ -543,34 +614,84 @@ export async function createWorkspace(
     profile,
   };
   const fragmentOwner = newOwner(installationId, displayName);
-  await atomicWriteJson(path.join(root, MANIFEST_FILENAME), manifest);
-  await atomicWriteJson(path.join(root, fragmentFilename(fragmentOwner)), fragmentPayload(workspaceId, fragmentOwner, []));
-  return loadWorkspace(root, installationId);
+  return withWriteLock(root, async () => {
+    const existing = await readdir(root);
+    if (existing.includes(MANIFEST_FILENAME) || existing.some((name) =>
+      name.endsWith(FRAGMENT_SUFFIX) || (name.startsWith(DEVICE_PREFIX) && name.endsWith(".json"))
+    )) {
+      throw new WorkspaceError("The selected folder already contains a TAcroMan workspace or fragments.");
+    }
+    await atomicWriteJson(path.join(root, MANIFEST_FILENAME), manifest);
+    await atomicWriteJson(path.join(root, fragmentFilename(fragmentOwner)), fragmentPayload(workspaceId, fragmentOwner, []));
+    return loadWorkspace(root, fragmentOwner.installation_id);
+  });
 }
 
-export async function joinWorkspace(workspacePath: string, installationId: string): Promise<WorkspaceSnapshot> {
+// Serialize revision checks and writes by both hosts on a shared filesystem.
+async function withWriteLock<T>(root: string, write: () => Promise<T>): Promise<T> {
+  const lock = path.join(root, WRITE_LOCK);
   try {
-    return await loadWorkspace(workspacePath, installationId);
+    await mkdir(lock);
   } catch (error) {
-    if (!(error instanceof WorkspaceError) || !error.message.includes("does not own a fragment")) throw error;
-  }
-  const root = path.resolve(workspacePath);
-  const manifestFile = await readJson(path.join(root, MANIFEST_FILENAME));
-  marker(manifestFile.raw, WORKSPACE_FORMAT, path.join(root, MANIFEST_FILENAME));
-  const workspaceId = uuid(manifestFile.raw.workspace_id, "workspace_id");
-  let fragmentOwner = newOwner(installationId);
-  let target = path.join(root, fragmentFilename(fragmentOwner));
-  while (true) {
-    try {
-      await stat(target);
-      fragmentOwner = newOwner(installationId);
-      target = path.join(root, fragmentFilename(fragmentOwner));
-    } catch {
-      break;
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new WorkspaceConflictError("Another editor is updating this workspace. Try again.");
     }
+    throw error;
   }
-  await atomicWriteJson(target, fragmentPayload(workspaceId, fragmentOwner, []));
-  return loadWorkspace(root, installationId);
+  try {
+    return await write();
+  } finally {
+    await rmdir(lock);
+  }
+}
+
+async function checkDevice(current: WorkspaceSnapshot, deviceId?: string, handoff = false): Promise<void> {
+  const id = current.localOwner.installation_id;
+  const previous = current.participants.find((item) => item.id === id)?.deviceId;
+  if (deviceId !== undefined) deviceId = uuid(deviceId, "device_id");
+  if (previous && previous !== deviceId && !handoff) {
+    throw new WorkspaceConflictError("Another device edits this participant. Switch participants to take over.");
+  }
+  if (deviceId !== undefined && previous !== deviceId) {
+    await atomicWriteJson(path.join(current.workspacePath, `${DEVICE_PREFIX}${id}.json`), {
+      format: DEVICE_FORMAT,
+      format_version: FORMAT_VERSION,
+      workspace_id: current.workspaceId,
+      participant_id: id,
+      device_id: deviceId,
+    });
+  }
+}
+
+/** Explicit, confirmed handoff. Leave the existing participant fragment intact. */
+export async function claimParticipant(
+  workspacePath: string, participantId: string, deviceId: string, expectedRevision: string,
+): Promise<WorkspaceSnapshot> {
+  return withWriteLock(workspacePath, async () => {
+    const current = await loadWorkspace(workspacePath, participantId);
+    if (current.revision !== expectedRevision) throw new WorkspaceConflictError();
+    await checkDevice(current, uuid(deviceId, "device_id"), true);
+    return loadWorkspace(workspacePath, participantId);
+  });
+}
+
+export async function joinWorkspace(
+  workspacePath: string, installationId: string, displayName?: string, expectedRevision?: string,
+): Promise<WorkspaceSnapshot> {
+  const root = path.resolve(workspacePath);
+  const id = uuid(installationId, "participant_id");
+  return withWriteLock(root, async () => {
+    const info = await inspectWorkspace(root);
+    if (expectedRevision !== undefined && info.revision !== expectedRevision) throw new WorkspaceConflictError();
+    if (!info.participants.some((item) => item.id === id)) {
+      const files = await readdir(root);
+      let fragmentOwner = newOwner(id, displayName);
+      while (files.includes(fragmentFilename(fragmentOwner))) fragmentOwner = newOwner(id, displayName);
+      const target = path.join(root, fragmentFilename(fragmentOwner));
+      await atomicWriteJson(target, fragmentPayload(info.workspaceId, fragmentOwner, []));
+    }
+    return loadWorkspace(root, id);
+  });
 }
 
 export async function saveLocalEntries(
@@ -578,14 +699,18 @@ export async function saveLocalEntries(
   installationId: string,
   expectedRevision: string,
   localEntries: WorkspaceEntry[],
+  deviceId?: string,
 ): Promise<WorkspaceSnapshot> {
-  const current = await loadWorkspace(workspacePath, installationId);
-  if (current.revision !== expectedRevision) throw new WorkspaceConflictError();
-  const fragment = fragmentPayload(current.workspaceId, current.localOwner, localEntries);
-  // Validate before replacing the last good fragment, including UID uniqueness.
-  entries(fragment.payload.entries, current.localFragmentPath);
-  await atomicWriteJson(current.localFragmentPath, fragment);
-  return loadWorkspace(workspacePath, installationId);
+  return withWriteLock(workspacePath, async () => {
+    const current = await loadWorkspace(workspacePath, installationId);
+    if (current.revision !== expectedRevision) throw new WorkspaceConflictError();
+    const fragment = fragmentPayload(current.workspaceId, current.localOwner, localEntries);
+    // Validate before replacing the last good fragment, including UID uniqueness.
+    entries(fragment.payload.entries, current.localFragmentPath);
+    await checkDevice(current, deviceId);
+    await atomicWriteJson(current.localFragmentPath, fragment);
+    return loadWorkspace(workspacePath, installationId);
+  });
 }
 
 export function withoutLocalEntry(workspace: WorkspaceSnapshot, uid: string): WorkspaceEntry[] {
@@ -601,14 +726,19 @@ export async function saveWorkspaceProfile(
   installationId: string,
   expectedRevision: string,
   profile: Record<string, unknown>,
+  deviceId?: string,
 ): Promise<WorkspaceSnapshot> {
-  const current = await loadWorkspace(workspacePath, installationId);
-  if (current.revision !== expectedRevision) throw new WorkspaceConflictError();
-  const manifestPath = path.join(current.workspacePath, MANIFEST_FILENAME);
-  const manifest = await readJson(manifestPath);
-  manifest.raw.profile = profile;
-  await atomicWriteJson(manifestPath, manifest.raw);
-  return loadWorkspace(workspacePath, installationId);
+  return withWriteLock(workspacePath, async () => {
+    const current = await loadWorkspace(workspacePath, installationId);
+    if (current.revision !== expectedRevision) throw new WorkspaceConflictError();
+    const manifestPath = path.join(current.workspacePath, MANIFEST_FILENAME);
+    const manifest = await readJson(manifestPath);
+    validateProfile(profile);
+    manifest.raw.profile = profile;
+    await checkDevice(current, deviceId);
+    await atomicWriteJson(manifestPath, manifest.raw);
+    return loadWorkspace(workspacePath, installationId);
+  });
 }
 
 export async function renameParticipant(
@@ -616,25 +746,55 @@ export async function renameParticipant(
   installationId: string,
   expectedRevision: string,
   displayName: string,
+  deviceId?: string,
 ): Promise<WorkspaceSnapshot> {
-  const current = await loadWorkspace(workspacePath, installationId);
-  if (current.revision !== expectedRevision) throw new WorkspaceConflictError();
-  const renamedOwner = { ...current.localOwner, display_name: safeName(displayName) };
-  const target = path.join(current.workspacePath, fragmentFilename(renamedOwner));
-  const sameTarget = process.platform === "win32"
-    ? target.toLocaleLowerCase() === current.localFragmentPath.toLocaleLowerCase()
-    : target === current.localFragmentPath;
-  if (!sameTarget) {
-    try {
-      await stat(target);
+  return withWriteLock(workspacePath, async () => {
+    const current = await loadWorkspace(workspacePath, installationId);
+    if (current.revision !== expectedRevision) throw new WorkspaceConflictError();
+    const renamedOwner = { ...current.localOwner, display_name: safeName(displayName) };
+    const target = path.join(current.workspacePath, fragmentFilename(renamedOwner));
+    const sameTarget = process.platform === "win32"
+      ? target.toLocaleLowerCase() === current.localFragmentPath.toLocaleLowerCase()
+      : target === current.localFragmentPath;
+    if (!sameTarget && (await readdir(current.workspacePath)).includes(path.basename(target))) {
       throw new WorkspaceError(`${path.basename(target)} already exists.`);
-    } catch (error) {
-      if (error instanceof WorkspaceError) throw error;
+    }
+    await checkDevice(current, deviceId);
+    await atomicWriteJson(current.localFragmentPath, fragmentPayload(current.workspaceId, renamedOwner, current.localEntries));
+    if (path.basename(target) !== path.basename(current.localFragmentPath)) await rename(current.localFragmentPath, target);
+    return loadWorkspace(workspacePath, installationId);
+  });
+}
+
+/** Only propose additions safe against every owner and every other incoming row. */
+export function differentialImport(snapshot: WorkspaceSnapshot, imported: WorkspaceEntry[]): DifferentialImport {
+  const existing = snapshot.entries.flatMap((entry) => entry.sources.map((source) => source.entry));
+  for (const conflict of snapshot.conflicts) existing.push(...conflict.variants.map((source) => source.entry));
+  const candidates = [...existing, ...imported];
+  const commands = commandDefinitions(snapshot.profile);
+  const seen = new Set(existing.map(exactContent));
+  const entries = [...snapshot.localEntries];
+  const added: string[] = [];
+  const changed: string[] = [];
+  const uids = new Set<string>();
+  let identical = 0;
+  for (const entry of imported) {
+    if (!entry.uid.trim() || uids.has(entry.uid)) throw new WorkspaceError("The import contains a missing or duplicate UID.");
+    uids.add(entry.uid);
+    const content = exactContent(entry);
+    if (seen.has(content)) {
+      identical++;
+    } else if (candidates.some((candidate) =>
+      candidate !== entry && sameIdentity(entry, candidate, commands) && exactContent(candidate) !== content
+    )) {
+      changed.push(labelFor(entry, snapshot.profile));
+    } else {
+      entries.push(entry);
+      seen.add(content);
+      added.push(labelFor(entry, snapshot.profile));
     }
   }
-  await atomicWriteJson(current.localFragmentPath, fragmentPayload(current.workspaceId, renamedOwner, current.localEntries));
-  if (path.basename(target) !== path.basename(current.localFragmentPath)) await rename(current.localFragmentPath, target);
-  return loadWorkspace(workspacePath, installationId);
+  return { entries, added, identical, changed };
 }
 
 export function legacyEntries(raw: unknown): WorkspaceEntry[] {

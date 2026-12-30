@@ -35,20 +35,40 @@ def read_shared_state(path: Path | None = None) -> dict[str, Any]:
 
 def ensure_installation_id(path: Path | None = None) -> str:
     """Return the stable installation UUID shared by both local frontends."""
+    return _ensure_uuid("installationId", path)
+
+
+def ensure_device_id(path: Path | None = None) -> str:
+    """A local writer ID independent of any participant (even migrated IDs)."""
+    return _ensure_uuid("deviceId", path)
+
+
+def _ensure_uuid(field: str, path: Path | None) -> str:
     target = path or shared_state_path()
     state = read_shared_state(target)
-    value = state.get("installationId")
+    value = state.get(field)
     if isinstance(value, str):
         try:
             return str(UUID(value))
         except ValueError:
             pass
-    installation_id = str(uuid4())
+    value = str(uuid4())
     state["version"] = 2
-    state["installationId"] = installation_id
-    target.parent.mkdir(parents=True, exist_ok=True)
+    state[field] = value
     atomic_write_text(target, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
-    return installation_id
+    return value
+
+
+def participant_for_workspace(state: dict[str, Any], workspace_id: str) -> str | None:
+    """Prefer a saved choice. Only unassigned workspaces inherit the 1.1 identity."""
+    choices = state.get("workspaceParticipants")
+    if isinstance(choices, dict) and workspace_id in choices:
+        value = choices[workspace_id]
+    elif state.get("workspaceId") == workspace_id and state.get("participantId"):
+        value = state["participantId"]
+    else:
+        value = state.get("installationId")
+    return value if isinstance(value, str) else None
 
 
 def clear_legacy_database_path(path: Path | None = None) -> None:
@@ -107,39 +127,50 @@ def write_vscode_integration_state(
     *,
     fragment_path: str | Path | None = None,
     installation_id: str | None = None,
+    device_id: str | None = None,
+    workspace_id: str | None = None,
+    participant_id: str | None = None,
     legacy_database_path: str | Path | None = None,
     output_mode: str | None = None,
     language: str | None = None,
     state_path: Path | None = None,
 ) -> None:
     """Merge the active frontend state into the shared per-user file."""
-    try:
-        target = state_path or shared_state_path()
-        payload: dict[str, Any] = read_shared_state(target)
-        payload.pop("last_database_path", None)
-        payload.pop("profilesPath", None)
-        payload.pop("selectedProfileId", None)
-        payload.pop("renderProfile", None)
-        payload["version"] = 2
-        payload["launcher"] = detect_editor_launcher()
+    target = state_path or shared_state_path()
+    payload: dict[str, Any] = read_shared_state(target)
+    payload.pop("last_database_path", None)
+    payload.pop("profilesPath", None)
+    payload.pop("selectedProfileId", None)
+    payload.pop("renderProfile", None)
+    payload["version"] = 2
+    payload["launcher"] = detect_editor_launcher()
 
-        if workspace_path is not None and str(workspace_path).strip():
-            payload["workspacePath"] = str(Path(workspace_path).expanduser().resolve())
-            payload.pop("databasePath", None)
-        if fragment_path is not None and str(fragment_path).strip():
-            payload["fragmentPath"] = str(Path(fragment_path).expanduser().resolve())
-        if installation_id:
-            payload["installationId"] = str(UUID(installation_id))
-        if legacy_database_path is not None and str(legacy_database_path).strip():
-            payload["legacyDatabasePath"] = str(Path(legacy_database_path).expanduser().resolve())
-        if output_path is not None and str(output_path).strip():
-            payload["outputPath"] = str(Path(output_path).expanduser().resolve())
-        if output_mode in {"project", "database", "custom"}:
-            payload["outputMode"] = output_mode
-        if language:
-            payload["language"] = language
+    if workspace_path is not None and str(workspace_path).strip():
+        payload["workspacePath"] = str(Path(workspace_path).expanduser().resolve())
+        payload.pop("databasePath", None)
+    if fragment_path is not None and str(fragment_path).strip():
+        payload["fragmentPath"] = str(Path(fragment_path).expanduser().resolve())
+    if installation_id:
+        payload["installationId"] = str(UUID(installation_id))
+    if device_id:
+        payload["deviceId"] = str(UUID(device_id))
+    if workspace_id and participant_id:
+        workspace_id = str(UUID(workspace_id))
+        participant_id = str(UUID(participant_id))
+        payload["workspaceId"] = workspace_id
+        payload["participantId"] = participant_id
+        choices = payload.get("workspaceParticipants")
+        if not isinstance(choices, dict):
+            choices = {}
+        payload["workspaceParticipants"] = {**choices, workspace_id: participant_id}
+    if legacy_database_path is not None and str(legacy_database_path).strip():
+        payload["legacyDatabasePath"] = str(Path(legacy_database_path).expanduser().resolve())
+    if output_path is not None and str(output_path).strip():
+        payload["outputPath"] = str(Path(output_path).expanduser().resolve())
+    if output_mode in {"project", "database", "custom"}:
+        payload["outputMode"] = output_mode
+    if language:
+        payload["language"] = language
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    except (OSError, UnicodeError, ValueError, TypeError):
-        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")

@@ -13,13 +13,19 @@ from tacroman.workspace import (
     MANIFEST_FILENAME,
     WorkspaceConflictError,
     WorkspaceError,
+    DEVICE_PREFIX,
+    WRITE_LOCK,
+    claim_participant,
     create_workspace,
+    differential_import,
     fragment_filename,
     import_legacy_database,
+    inspect_workspace,
     join_workspace,
     load_workspace,
     rename_participant,
     save_local_entries,
+    save_workspace_profile,
     write_output_if_changed,
 )
 
@@ -43,6 +49,100 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(renamed.local_owner.installation_id, self.first)
             self.assertEqual(renamed.local_owner.suffix, suffix)
             self.assertEqual(renamed.local_fragment_path.name, f"Peter Smith_{suffix}.tacroman.json")
+
+    def test_discovery_validates_parent_and_never_joins_implicitly(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            first = create_workspace(root, self.first, self.profile, display_name="Sam")
+            first = save_local_entries(root, self.first, first.revision, [
+                CommandEntry("acronym", {"short": "AB", "long": "alpha beta"}),
+            ])
+            other = join_workspace(root, self.second, display_name="Sam", expected_revision=first.revision)
+            info = inspect_workspace(first.local_fragment_path)
+            self.assertEqual(info.workspace_path, root)
+            self.assertEqual(info.workspace_id, other.workspace_id)
+            self.assertEqual(info.revision, other.revision)
+            self.assertEqual(info.suggested_id, self.first)
+            self.assertEqual({p.id: p.count for p in info.participants}, {self.first: 1, self.second: 0})
+            self.assertIsNone(inspect_workspace(root / MANIFEST_FILENAME).suggested_id)
+            self.assertEqual(inspect_workspace(root).participants, other.participants)
+            self.assertEqual(len(list(root.iterdir())), 3)
+            with self.assertRaises(WorkspaceConflictError):
+                join_workspace(root, str(uuid4()), expected_revision=first.revision)
+            unrelated = root / "archive.vscode.json"
+            unrelated.write_text("{}", encoding="utf-8")
+            with self.assertRaises(WorkspaceError):
+                inspect_workspace(unrelated)
+            (root / MANIFEST_FILENAME).unlink()
+            with self.assertRaises(WorkspaceError):
+                inspect_workspace(first.local_fragment_path)
+
+    def test_device_handoff_guards_all_writes_and_never_rewrites_the_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            laptop, desktop = str(uuid4()), str(uuid4())
+            first = create_workspace(root, self.first, self.profile)
+            item = CommandEntry("acronym", {"short": "A", "long": "alpha"})
+            saved = save_local_entries(root, self.first, first.revision, [item], laptop)
+            self.assertEqual(saved.participants[0].device_id, laptop)
+            original = saved.local_fragment_path.read_bytes()
+            taken = claim_participant(root, self.first, desktop, saved.revision)
+            self.assertNotEqual(taken.revision, saved.revision)
+            self.assertEqual(taken.participants[0].device_id, desktop)
+            with self.assertRaises(WorkspaceConflictError):
+                claim_participant(root, self.first, laptop, saved.revision)
+            for write, value in (
+                (save_local_entries, []), (save_workspace_profile, self.profile), (rename_participant, "Renamed"),
+            ):
+                with self.assertRaises(WorkspaceConflictError):
+                    write(root, self.first, taken.revision, value, laptop)
+            with self.assertRaises(WorkspaceConflictError):
+                save_local_entries(root, self.first, taken.revision, [])
+            self.assertEqual(saved.local_fragment_path.read_bytes(), original)
+            lock = root / WRITE_LOCK
+            lock.mkdir()
+            with self.assertRaises(WorkspaceConflictError):
+                save_local_entries(root, self.first, taken.revision, [], desktop)
+            lock.rmdir()
+            renamed = rename_participant(root, self.first, taken.revision, "Renamed", desktop)
+            self.assertEqual(renamed.participants[0].device_id, desktop)
+            marker = root / f"{DEVICE_PREFIX}{self.first}.json"
+            conflict = marker.with_name(f"{marker.stem} (conflicted copy).json")
+            conflict.write_bytes(marker.read_bytes())
+            with self.assertRaises(WorkspaceError):
+                inspect_workspace(root)
+            conflict.unlink()
+            content = json.loads(marker.read_text(encoding="utf-8"))
+            content["workspace_id"] = str(uuid4())
+            marker.write_text(json.dumps(content), encoding="utf-8")
+            with self.assertRaises(WorkspaceError):
+                inspect_workspace(root)
+
+    def test_differential_import_skips_foreign_identical_and_divergent_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = create_workspace(root, self.first, self.profile)
+            original = CommandEntry("acronym", {"short": "A", "long": "alpha\r\nbeta"})
+            saved = save_local_entries(root, self.first, first.revision, [original])
+            local = join_workspace(root, self.second)
+            new = CommandEntry("acronym", {"short": "B", "long": "new"})
+            diff = differential_import(local, [
+                CommandEntry("acronym", {"short": "A", "long": "alpha\nbeta"}),
+                CommandEntry("acronym", {"short": "a", "long": "another"}),
+                CommandEntry("acronym", {"short": "Z", "long": "changed"}, uid=original.uid),
+                new,
+                CommandEntry("acronym", {"short": "C", "long": "first"}),
+                CommandEntry("acronym", {"short": "C", "long": "second"}),
+            ])
+            self.assertEqual(diff.entries, [new])
+            self.assertEqual(diff.added, ["B"])
+            self.assertEqual(diff.identical, 1)
+            self.assertEqual(diff.changed, ["a", "Z", "C", "C"])
+            self.assertEqual(inspect_workspace(root).revision, local.revision)
+            after = save_local_entries(root, self.second, local.revision, diff.entries)
+            self.assertEqual(len(after.entries), 2)
+            self.assertFalse(after.conflicts)
+            self.assertEqual(load_workspace(root, self.first).local_entries, saved.local_entries)
 
     def test_identical_duplicates_merge_and_divergent_duplicates_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

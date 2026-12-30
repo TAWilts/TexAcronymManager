@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from importlib.resources import files
 import json
 from pathlib import Path
@@ -17,13 +17,15 @@ from .desktop_startup import run_smoke_test, show_load_error
 from .i18n import DEFAULT_LANGUAGE, normalize_language
 from .importing import parse_acronym_package, read_tex_file
 from .model import CommandEntry, acronym_to_entry, command_map, validate_entry
-from .profiles import load_profiles, normalise_profile
+from .profiles import load_profile_file, load_profiles, normalise_profile
 from .reference_audit import audit_project, discover_reference_files
 from .rendering import render
-from .storage import load_database
+from .storage import parse_database
 from .vscode_integration import (
     clear_legacy_database_path,
+    ensure_device_id,
     ensure_installation_id,
+    participant_for_workspace,
     read_shared_state,
     shared_state_path,
     write_vscode_integration_state,
@@ -32,11 +34,14 @@ from .workspace import (
     MANIFEST_FILENAME,
     WorkspaceConflictError,
     WorkspaceError,
+    WorkspaceInfo,
     WorkspaceSnapshot,
+    claim_participant,
     create_workspace,
+    differential_import,
+    inspect_workspace,
     join_workspace,
     load_workspace,
-    merge_legacy_entries,
     preview_local_entries,
     rename_participant,
     save_local_entries,
@@ -57,7 +62,22 @@ class DatabaseConflictError(ValueError):
     """Raised when another frontend changed the database before a mutation."""
 
 
+@dataclass(frozen=True)
+class _PendingImport:
+    token: str
+    path: Path
+    source: bytes
+    entries: list[CommandEntry]
+    revision: str
+
+
+def _workspace_file(path: Path) -> bool:
+    return path.name == MANIFEST_FILENAME or path.name.endswith(".tacroman.json")
+
+
 def _default_workspace_path() -> Path:
+    if (Path.cwd() / MANIFEST_FILENAME).is_file():
+        return Path.cwd()
     return Path.home() / APP_NAME / "workspace"
 
 
@@ -148,6 +168,7 @@ class WebAppController:
         state_path: Path | None = None,
         emit: MessageEmitter | None = None,
         choose_database: PathChooser | None = None,
+        choose_workspace_file: PathChooser | None = None,
         choose_output: PathChooser | None = None,
         choose_new_database: PathChooser | None = None,
         choose_import_tex: PathChooser | None = None,
@@ -159,6 +180,7 @@ class WebAppController:
         self.state_path = (state_path or shared_state_path()).expanduser().resolve()
         self.emit = emit or (lambda _message: None)
         self.choose_database = choose_database
+        self.choose_workspace_file = choose_workspace_file
         self.choose_output = choose_output
         self.choose_new_database = choose_new_database
         self.choose_import_tex = choose_import_tex
@@ -167,24 +189,44 @@ class WebAppController:
         self.choose_tool_paths = choose_tool_paths
         self.close_app = close_app
         self._lock = threading.RLock()
-        self._pending_database_import: tuple[str, Path, list[CommandEntry], str] | None = None
+        self._pending_database_import: _PendingImport | None = None
 
-        state = read_shared_state(self.state_path)
+        self._pending_picker: tuple[str, WorkspaceInfo] | None = None
+        self._startup_picker: WorkspaceInfo | None = None
+        self._needs_participant = False
         self.installation_id = ensure_installation_id(self.state_path)
+        self.device_id = ensure_device_id(self.state_path)
+        state = read_shared_state(self.state_path)
+        self.language = normalize_language(str(state.get("language") or DEFAULT_LANGUAGE))
         stored_workspace = _resolved_path(state.get("workspacePath"))
+        if database_path and _workspace_file(database_path):
+            workspace_path, database_path = database_path, None
+        if profiles_path and _workspace_file(profiles_path):
+            workspace_path, profiles_path = profiles_path, None
         self.legacy_database_path = (
             database_path
             or _resolved_path(state.get("legacyDatabasePath"))
             or _resolved_path(state.get("databasePath"))
         )
-        self.workspace_path = (workspace_path or stored_workspace or _default_workspace_path()).expanduser().resolve()
-        default_profiles_path = profiles_path or self.workspace_path / PROFILE_FILENAME
-        profile_library = load_profiles(default_profiles_path, language=normalize_language(str(state.get("language") or DEFAULT_LANGUAGE)))
-        if (self.workspace_path / MANIFEST_FILENAME).is_file():
-            self._workspace = join_workspace(self.workspace_path, self.installation_id)
+        target = (workspace_path or stored_workspace or _default_workspace_path()).expanduser()
+        if target.is_file() or _workspace_file(target) or (target / MANIFEST_FILENAME).is_file():
+            info = inspect_workspace(target)
+            saved = participant_for_workspace(state, info.workspace_id)
+            remembered = next((item.id for item in info.participants if item.id == saved), None)
+            # Preview only: no user, output, fragment or mapping is created on first
+            # contact with a populated workspace until the user chooses explicitly.
+            self._needs_participant = remembered is None or bool(info.suggested_id and info.suggested_id != remembered)
+            if self._needs_participant or info.suggested_id:
+                self._startup_picker = info
+            preview_id = remembered or info.suggested_id or info.participants[0].id
+            self._workspace = load_workspace(info.workspace_path, preview_id)
         else:
-            self._workspace = create_workspace(self.workspace_path, self.installation_id, profile_library[0])
-
+            if target.suffix.lower() == ".json" or (stored_workspace == target and not workspace_path):
+                raise WorkspaceError(f"Workspace unavailable: {target}")
+            library = load_profiles(profiles_path or target / PROFILE_FILENAME, language=self.language)
+            self._workspace = create_workspace(target, self.installation_id, library[0])
+        self.workspace_path = self._workspace.workspace_path
+        self.profiles_path = (profiles_path or self.workspace_path / PROFILE_FILENAME).expanduser().resolve()
         stored_output = _resolved_path(state.get("outputPath"))
         self.output_path = (output_path or stored_output or self.workspace_path / "entries.tex").expanduser().resolve()
         stored_mode = str(state.get("outputMode", ""))
@@ -195,35 +237,58 @@ class WebAppController:
         )
         if self.output_mode == "database" and output_path is None:
             self.output_path = self.workspace_path / "entries.tex"
-        self.language = normalize_language(str(state.get("language") or DEFAULT_LANGUAGE))
-        self.profiles_path = default_profiles_path.expanduser().resolve()
-        self.profiles = load_profiles(self.profiles_path, language=self.language)
-        manifest_profile_id = str(self._workspace.profile.get("id") or "workspace-profile")
-        self.profiles = [
-            self._workspace.profile,
-            *(item for item in self.profiles if str(item.get("id")) != manifest_profile_id),
-        ]
-        self.selected_profile_id = manifest_profile_id
+        self._load_profiles()
         self._known_workspace_revision = self._workspace.revision
-        self._write_output(self._workspace)
-        self._publish_state()
+        self._known_state_signature = _file_signature(self.state_path)
+        self._known_legacy_files = self._legacy_files()
+        if not self._needs_participant:
+            self._write_output()
+            self._publish_state()
+
+    @property
+    def participant_id(self) -> str:
+        # Keep the 1.1 wire format while the participant may differ per workspace.
+        return self._workspace.local_owner.installation_id
+
+    @property
+    def read_only(self) -> bool:
+        return self._needs_participant or any(
+            item.id == self.participant_id and item.device_id not in {None, self.device_id}
+            for item in self._workspace.participants
+        )
+
+    def _legacy_files(self) -> list[str]:
+        return sorted(item.name for item in self.workspace_path.glob("*.vscode.json")
+                      if item.is_file() and not item.is_symlink())
 
     @property
     def active_profile(self) -> dict[str, object]:
         return self._workspace.profile
 
     def _load_profiles(self) -> None:
-        library = load_profiles(self.profiles_path, language=self.language)
+        # Only the manifest defines the active profile. A malformed optional
+        # library should not prevent opening a workspace or changing participant.
+        self._profile_warning = None
+        try:
+            library = load_profiles(self.profiles_path, language=self.language)
+        except (OSError, ValueError, TypeError) as error:
+            self._profile_warning = f"{self.profiles_path.name} — {error}"
+            library = load_profiles(language=self.language)
         active_id = str(self._workspace.profile.get("id") or "workspace-profile")
         self.profiles = [self._workspace.profile, *(item for item in library if str(item.get("id")) != active_id)]
         self.selected_profile_id = active_id
 
     def _publish_state(self) -> None:
+        if self._needs_participant:
+            return
         write_vscode_integration_state(
             self.workspace_path,
             self.output_path,
             fragment_path=self._workspace.local_fragment_path,
             installation_id=self.installation_id,
+            device_id=self.device_id,
+            participant_id=self.participant_id,
+            workspace_id=self._workspace.workspace_id,
             legacy_database_path=self.legacy_database_path,
             output_mode=self.output_mode,
             language=self.language,
@@ -236,12 +301,12 @@ class WebAppController:
 
     def _write_output(self, workspace: WorkspaceSnapshot | None = None) -> bool:
         current = workspace or self._workspace
-        if current.export_blocked:
+        if self._needs_participant or current.export_blocked:
             return False
         return write_output_if_changed(self.output_path, render(current.entries, current.profile))
 
     def _refresh_workspace(self) -> WorkspaceSnapshot:
-        self._workspace = load_workspace(self.workspace_path, self.installation_id)
+        self._workspace = load_workspace(self.workspace_path, self.participant_id)
         self._known_workspace_revision = self._workspace.revision
         self._load_profiles()
         return self._workspace
@@ -249,24 +314,29 @@ class WebAppController:
     def snapshot(self) -> dict[str, object]:
         with self._lock:
             current = self._refresh_workspace()
+            writable = not self.read_only
             return {
                 "hostKind": "desktop",
                 "workspacePath": str(self.workspace_path),
-                "fragmentPath": str(current.local_fragment_path),
+                "fragmentPath": "" if self._needs_participant else str(current.local_fragment_path),
+                "readOnly": not writable,
+                "workspaceError": self._profile_warning,
+                "legacyFiles": self._legacy_files(),
                 "outputPath": str(self.output_path),
                 "language": self.language,
                 "revision": current.revision,
                 "exportBlocked": current.export_blocked,
-                "owner": current.local_owner.to_dict(),
+                "owner": {"display_name": "—"} if self._needs_participant else current.local_owner.to_dict(),
                 "fragmentCount": current.fragment_count,
-                "legacyDatabasePath": str(self.legacy_database_path) if self.legacy_database_path else None,
+                "legacyDatabasePath": str(self.legacy_database_path)
+                if self.legacy_database_path and not self._startup_picker else None,
                 "entries": [
                     {
                         "uid": item.entry.uid,
-                        "localUid": item.local_uid,
+                        "localUid": item.local_uid if writable else None,
                         "commandId": item.entry.command_id,
                         "values": dict(item.entry.values),
-                        "editable": item.local_uid is not None,
+                        "editable": writable and item.local_uid is not None,
                         "sources": [
                             {
                                 "owner": source.owner.display_name,
@@ -283,7 +353,7 @@ class WebAppController:
                     {
                         "id": conflict.conflict_id,
                         "label": conflict.label,
-                        "localUids": list(conflict.local_uids),
+                        "localUids": list(conflict.local_uids) if writable else [],
                         "variants": [
                             {
                                 "uid": source.entry.uid,
@@ -292,7 +362,7 @@ class WebAppController:
                                 "owner": source.owner.display_name,
                                 "installationId": source.owner.installation_id,
                                 "fragment": source.fragment_path.name,
-                                "editable": source.owner.installation_id == self.installation_id,
+                                "editable": writable and source.owner.installation_id == self.participant_id,
                             }
                             for source in conflict.variants
                         ],
@@ -312,8 +382,21 @@ class WebAppController:
     def _send_error(self, error: object) -> None:
         self.emit({"type": "error", "message": str(error)})
 
+    def _check_selection(self) -> None:
+        # Native choosers can remain open while the other frontend switches.
+        if _file_signature(self.state_path) == self._known_state_signature:
+            return
+        if self.poll_once():
+            raise DatabaseConflictError("The selection changed in another window. Try again.")
+
     def _ensure_revision(self, expected: object) -> WorkspaceSnapshot:
+        self._check_selection()
         current = self._refresh_workspace()
+        if self.read_only:
+            raise WorkspaceConflictError(
+                "Schreibgeschützt. Wähle zuerst deinen Teilnehmer auf diesem Gerät."
+                if self.language == "de" else "Read-only. Choose your participant on this device first."
+            )
         if not isinstance(expected, str) or current.revision != expected:
             raise DatabaseConflictError(
                 "The workspace changed outside this editor. Reload it before saving again."
@@ -358,7 +441,9 @@ class WebAppController:
         existing_conflicts = {conflict.conflict_id for conflict in current.conflicts}
         if any(conflict.conflict_id not in existing_conflicts for conflict in proposed_conflicts):
             raise ValueError("This change would create a new workspace conflict.")
-        self._workspace = save_local_entries(self.workspace_path, self.installation_id, current.revision, entries)
+        self._workspace = save_local_entries(
+            self.workspace_path, self.participant_id, current.revision, entries, self.device_id,
+        )
         self._known_workspace_revision = self._workspace.revision
         self._write_output(self._workspace)
         self._publish_state()
@@ -372,26 +457,93 @@ class WebAppController:
         remaining = [entry for entry in entries if entry.uid != uid]
         if len(entries) - len(remaining) != 1:
             raise ValueError("The selected entry is read-only, ambiguous or no longer exists.")
-        self._workspace = save_local_entries(self.workspace_path, self.installation_id, current.revision, remaining)
+        self._workspace = save_local_entries(
+            self.workspace_path, self.participant_id, current.revision, remaining, self.device_id,
+        )
         self._known_workspace_revision = self._workspace.revision
         self._write_output(self._workspace)
         self._publish_state()
 
-    def _select_database(self) -> None:
-        if self.choose_database is None:
-            return
-        selected = self.choose_database(self.workspace_path)
-        if selected is None:
-            return
-        self.workspace_path = selected.expanduser().resolve()
-        self._workspace = join_workspace(self.workspace_path, self.installation_id)
+    def _activate(self, workspace: WorkspaceSnapshot) -> None:
+        changed_folder = workspace.workspace_path != self.workspace_path
+        if changed_folder:
+            self.profiles_path = workspace.workspace_path / PROFILE_FILENAME
+        self.workspace_path = workspace.workspace_path
+        self._workspace = workspace
+        self._needs_participant = False
+        self._pending_database_import = None
+        self._pending_picker = None
         if self.output_mode == "database":
             self.output_path = self.workspace_path / "entries.tex"
-        self.profiles_path = self.workspace_path / PROFILE_FILENAME
         self._load_profiles()
-        self._known_workspace_revision = self._workspace.revision
-        self._write_output(self._workspace)
+        self._known_workspace_revision = workspace.revision
+        self._known_legacy_files = self._legacy_files()
         self._publish_state()
+        self._write_output()
+        self._send_snapshot("selection")
+
+    def _show_participants(self, info: WorkspaceInfo) -> None:
+        token = str(uuid4())
+        self._pending_picker = (token, info)
+        saved = participant_for_workspace(read_shared_state(self.state_path), info.workspace_id)
+        current = next((p.id for p in info.participants if p.id == saved), None)
+        self.emit({
+            "type": "participantPicker",
+            "token": token,
+            "workspacePath": str(info.workspace_path),
+            "participants": [
+                {"id": item.id, "name": item.name, "filename": item.filename, "count": item.count,
+                 "otherDevice": item.device_id not in {None, self.device_id}}
+                for item in info.participants
+            ],
+            "suggestedId": info.suggested_id,
+            "currentId": current,
+            "required": current is None,
+        })
+
+    def _select_participant(self, message: dict[str, object]) -> None:
+        self._check_selection()
+        pending = self._pending_picker
+        if not pending or pending[0] != message.get("token"):
+            raise WorkspaceConflictError("This participant selection is no longer available.")
+        self._pending_picker = None
+        _, info = pending
+        participant = message.get("participantId")
+        name = message.get("displayName")
+        chosen = next((p for p in info.participants if p.id == participant), None)
+        if chosen is not None and name is None:
+            if chosen.device_id not in {None, self.device_id} and message.get("confirmHandoff") is not True:
+                raise WorkspaceConflictError(
+                    "Bestätige die Übernahme nach der Synchronisierung."
+                    if self.language == "de" else "Confirm the handoff after synchronization."
+                )
+            selected = claim_participant(info.workspace_path, chosen.id, self.device_id, info.revision)
+        elif participant is None and isinstance(name, str) and name.strip():
+            selected = join_workspace(
+                info.workspace_path, str(uuid4()), display_name=name.strip(), expected_revision=info.revision,
+            )
+        else:
+            raise ValueError("Choose a listed participant or enter a name for a new one.")
+        self._activate(selected)
+
+    def _open_workspace(self, path: Path) -> None:
+        self._check_selection()
+        info = inspect_workspace(path)
+        saved = participant_for_workspace(read_shared_state(self.state_path), info.workspace_id)
+        if info.suggested_id or not saved or not any(p.id == saved for p in info.participants):
+            self._show_participants(info)
+            return
+        self._activate(load_workspace(info.workspace_path, saved))
+
+    def _select_database(self, message: dict[str, object]) -> None:
+        chooser = self.choose_workspace_file if message["type"] == "selectWorkspaceFile" else self.choose_database
+        selected = chooser(self.workspace_path) if chooser else None
+        if selected is None:
+            return
+        if selected.name.endswith(".vscode.json") and selected.is_file():
+            self._preview_database(selected, message.get("revision"))
+        else:
+            self._open_workspace(selected)
 
     def _select_output(self) -> None:
         if self.choose_output is None:
@@ -399,6 +551,7 @@ class WebAppController:
         selected = self.choose_output(self.output_path)
         if selected is None:
             return
+        self._check_selection()
         self.output_path = selected.expanduser().resolve()
         self.output_mode = "custom"
         self._write_output(self._workspace)
@@ -410,17 +563,8 @@ class WebAppController:
         selected = self.choose_new_database(self.workspace_path)
         if selected is None:
             return
-        selected = selected.expanduser().resolve()
-        profile = self.active_profile
-        self.workspace_path = selected
-        self._workspace = create_workspace(self.workspace_path, self.installation_id, profile)
-        if self.output_mode == "database":
-            self.output_path = self.workspace_path / "entries.tex"
-        self.profiles_path = self.workspace_path / PROFILE_FILENAME
-        self._load_profiles()
-        self._known_workspace_revision = self._workspace.revision
-        self._write_output(self._workspace)
-        self._publish_state()
+        self._check_selection()
+        self._activate(create_workspace(selected.expanduser().resolve(), self.installation_id, self.active_profile))
 
     def _import_tex(self, message: dict[str, object]) -> None:
         if self.choose_import_tex is None:
@@ -455,7 +599,9 @@ class WebAppController:
                 if entry.command_id == "acronym"
             }
             entries.extend(entry for entry in unique_imports if entry.value("short").casefold() not in existing)
-        self._workspace = save_local_entries(self.workspace_path, self.installation_id, current.revision, entries)
+        self._workspace = save_local_entries(
+            self.workspace_path, self.participant_id, current.revision, entries, self.device_id,
+        )
         self._known_workspace_revision = self._workspace.revision
         self._write_output(self._workspace)
         self._publish_state()
@@ -467,44 +613,57 @@ class WebAppController:
         selected = self.choose_import_database(self.legacy_database_path or self.workspace_path)
         if selected is None:
             return
+        if _workspace_file(selected):
+            self._open_workspace(selected)
+            return
+        self._preview_database(selected, message.get("revision"))
+
+    def _preview_database(self, selected: Path, expected: object) -> None:
+        current = self._ensure_revision(expected)
+        self._pending_database_import = None
         selected = selected.expanduser().resolve()
-        imported = load_database(selected)
-        current = self._ensure_revision(message.get("revision"))
-        proposed = merge_legacy_entries(current.local_entries, imported)
-        added = len(proposed) - len(current.local_entries)
-        merged, conflicts = preview_local_entries(current, proposed)
-        current_duplicate_count = sum(max(0, len(item.sources) - 1) for item in current.merged_entries)
-        proposed_duplicate_count = sum(max(0, len(item.sources) - 1) for item in merged)
+        source = selected.read_bytes()
+        imported = parse_database(source.decode("utf-8-sig"), language=self.language)
+        diff = differential_import(current, imported)
         token = str(uuid4())
-        self._pending_database_import = (token, selected, proposed, current.revision)
+        if diff.added:
+            self._pending_database_import = _PendingImport(token, selected, source, diff.entries, current.revision)
         self.emit({
             "type": "importPreview",
             "token": token,
             "path": str(selected),
-            "importedCount": added,
-            "identicalDuplicates": len(imported) - added + max(0, proposed_duplicate_count - current_duplicate_count),
-            "conflicts": [conflict.label for conflict in conflicts],
+            "importedCount": len(diff.added),
+            "added": diff.added,
+            "changed": diff.changed,
+            "identicalDuplicates": diff.identical,
+            "conflicts": [conflict.label for conflict in current.conflicts],
             "revision": current.revision,
         })
 
     def _commit_database_import(self, message: dict[str, object]) -> None:
         pending = self._pending_database_import
         token = message.get("token")
-        if pending is None or not isinstance(token, str) or token != pending[0]:
+        if pending is None or not isinstance(token, str) or token != pending.token:
             raise ValueError("The database import preview is no longer available.")
-        _token, _selected, entries, revision = pending
+        self._pending_database_import = None
         self._ensure_revision(message.get("revision"))
-        if message.get("revision") != revision:
+        if message.get("revision") != pending.revision:
             raise DatabaseConflictError("The workspace changed after the import preview. Preview it again.")
+        if pending.path.read_bytes() != pending.source:
+            raise DatabaseConflictError(
+                "Die Quelldatei wurde geändert. Bitte erneut vergleichen."
+                if self.language == "de" else "The source file changed. Compare it again."
+            )
         self._workspace = save_local_entries(
             self.workspace_path,
-            self.installation_id,
-            revision,
-            entries,
+            self.participant_id,
+            pending.revision,
+            pending.entries,
+            self.device_id,
         )
-        self._pending_database_import = None
-        self.legacy_database_path = None
-        clear_legacy_database_path(self.state_path)
+        if pending.path == _resolved_path(self.legacy_database_path):
+            self.legacy_database_path = None
+            clear_legacy_database_path(self.state_path)
         self._known_workspace_revision = self._workspace.revision
         self._write_output(self._workspace)
         self._publish_state()
@@ -516,18 +675,28 @@ class WebAppController:
         selected = self.choose_profiles(self.profiles_path)
         if selected is None:
             return
-        selected_profiles = load_profiles(selected.expanduser().resolve(), language=self.language)
-        chosen = next(
-            (item for item in selected_profiles if str(item.get("id")) == self.selected_profile_id),
-            selected_profiles[0],
-        )
+        if _workspace_file(selected):
+            self._open_workspace(selected)
+            return
+        if selected.name.endswith(".vscode.json"):
+            self._preview_database(selected, message.get("revision"))
+            return
+        # A selected library can contain only new IDs. Do not silently substitute
+        # a bundled profile just because it matches the previous ID.
+        library = load_profile_file(selected, language=self.language)
+        if not library:
+            raise ValueError("Die LaTeX-Profilliste ist leer." if self.language == "de" else "Empty LaTeX profile list.")
+        chosen = next((item for item in library if item["id"] == self.selected_profile_id), library[0])
+        current = self._ensure_revision(message.get("revision"))
         self._workspace = save_workspace_profile(
-            self.workspace_path, self.installation_id, self._workspace.revision, chosen
+            self.workspace_path, self.participant_id, current.revision, chosen, self.device_id,
         )
+        self.profiles_path = selected.resolve()
         self._known_workspace_revision = self._workspace.revision
         self._load_profiles()
-        self._write_output(self._workspace)
+        self._write_output()
         self._publish_state()
+        self._send_snapshot("selection")
 
     def _set_language(self, message: dict[str, object]) -> None:
         language = normalize_language(str(message.get("language") or ""))
@@ -573,7 +742,7 @@ class WebAppController:
                 raise ValueError("The profile being edited no longer exists.")
             self.profiles = updated
         self._workspace = save_workspace_profile(
-            self.workspace_path, self.installation_id, self._workspace.revision, profile
+            self.workspace_path, self.participant_id, self._workspace.revision, profile, self.device_id,
         )
         self._known_workspace_revision = self._workspace.revision
         self._load_profiles()
@@ -707,7 +876,7 @@ class WebAppController:
             raise ValueError("The selected profile is not available.")
         selected = next(profile for profile in self.profiles if str(profile["id"]) == profile_id)
         self._workspace = save_workspace_profile(
-            self.workspace_path, self.installation_id, self._workspace.revision, selected
+            self.workspace_path, self.participant_id, self._workspace.revision, selected, self.device_id,
         )
         self._known_workspace_revision = self._workspace.revision
         self._load_profiles()
@@ -721,9 +890,10 @@ class WebAppController:
         self._ensure_revision(message.get("revision"))
         self._workspace = rename_participant(
             self.workspace_path,
-            self.installation_id,
+            self.participant_id,
             self._workspace.revision,
             name,
+            self.device_id,
         )
         self._known_workspace_revision = self._workspace.revision
         self._publish_state()
@@ -737,6 +907,23 @@ class WebAppController:
                 message_type = str(message["type"])
                 if message_type == "ready":
                     self._send_snapshot("initial")
+                    if self._startup_picker:
+                        self._show_participants(self._startup_picker)
+                        self._startup_picker = None
+                    return
+                if message_type == "cancelParticipant":
+                    if self._pending_picker and self._pending_picker[0] == message.get("token"):
+                        self._pending_picker = None
+                    return
+                if message_type != "exitApp":
+                    self._check_selection()
+                    if message.get("actorId") is not None and message["actorId"] != self.participant_id:
+                        raise WorkspaceConflictError("The active participant changed. Reload before editing.")
+                if message_type == "chooseParticipant":
+                    self._show_participants(inspect_workspace(self.workspace_path))
+                    return
+                if message_type == "selectParticipant":
+                    self._select_participant(message)
                     return
                 if message_type == "saveEntry":
                     self._save_entry(message)
@@ -746,9 +933,8 @@ class WebAppController:
                     self._delete_entry(message)
                     self._send_snapshot("mutation")
                     return
-                if message_type == "selectDatabase":
-                    self._select_database()
-                    self._send_snapshot("selection")
+                if message_type in {"selectDatabase", "selectWorkspaceFile"}:
+                    self._select_database(message)
                     return
                 if message_type == "selectOutput":
                     self._select_output()
@@ -756,7 +942,6 @@ class WebAppController:
                     return
                 if message_type == "newDatabase":
                     self._new_database()
-                    self._send_snapshot("selection")
                     return
                 if message_type == "importTex":
                     self._import_tex(message)
@@ -783,7 +968,6 @@ class WebAppController:
                     return
                 if message_type == "selectProfiles":
                     self._select_profiles(message)
-                    self._send_snapshot("selection")
                     return
                 if message_type == "setLanguage":
                     self._set_language(message)
@@ -840,10 +1024,24 @@ class WebAppController:
                 state = read_shared_state(self.state_path)
                 workspace = _resolved_path(state.get("workspacePath"))
                 output = _resolved_path(state.get("outputPath"))
-                if workspace and workspace != self.workspace_path:
-                    self.workspace_path = workspace
-                    self._workspace = join_workspace(self.workspace_path, self.installation_id)
-                    changed = True
+                if state.get("deviceId") and state["deviceId"] != self.device_id:
+                    raise WorkspaceError("The local device identity changed. Restart TAcroMan.")
+                if workspace:
+                    info = inspect_workspace(workspace)
+                    participant_id = participant_for_workspace(state, info.workspace_id)
+                    if (workspace != self.workspace_path or participant_id != self.participant_id
+                            or self._needs_participant):
+                        if not participant_id or not any(p.id == participant_id for p in info.participants):
+                            raise WorkspaceError("The selected participant is missing. Check synchronization.")
+                        current = load_workspace(workspace, participant_id)
+                        if workspace != self.workspace_path:
+                            self.profiles_path = workspace / PROFILE_FILENAME
+                        self.workspace_path = workspace
+                        self._workspace = current
+                        self._needs_participant = False
+                        self._pending_database_import = None
+                        self._pending_picker = None
+                        changed = True
                 if output and output != self.output_path:
                     self.output_path = output
                     changed = True
@@ -858,7 +1056,11 @@ class WebAppController:
                 self._load_profiles()
                 self._known_state_signature = state_signature
 
-            current = load_workspace(self.workspace_path, self.installation_id)
+            current = load_workspace(self.workspace_path, self.participant_id)
+            legacy_files = self._legacy_files()
+            if legacy_files != self._known_legacy_files:
+                self._known_legacy_files = legacy_files
+                changed = True
             if current.revision != self._known_workspace_revision:
                 self._workspace = current
                 self._known_workspace_revision = current.revision
@@ -883,6 +1085,7 @@ class DesktopWebApi:
         self._controller = controller_factory(
             emit=self._emit,
             choose_database=self._choose_database,
+            choose_workspace_file=self._choose_workspace_file,
             choose_output=self._choose_output,
             choose_new_database=self._choose_new_database,
             choose_import_tex=self._choose_import_tex,
@@ -914,6 +1117,19 @@ class DesktopWebApi:
             webview.FileDialog.FOLDER,
             directory=str(current),
             allow_multiple=False,
+        )
+        return Path(selected[0]) if selected else None
+
+    def _choose_workspace_file(self, current: Path) -> Path | None:
+        if self._window is None:
+            return None
+        import webview
+
+        selected = self._window.create_file_dialog(
+            webview.FileDialog.OPEN,
+            directory=str(current),
+            allow_multiple=False,
+            file_types=("TAcroMan workspace or participant (*.json)", "All files (*.*)"),
         )
         return Path(selected[0]) if selected else None
 
@@ -978,7 +1194,7 @@ class DesktopWebApi:
             webview.FileDialog.OPEN,
             directory=str(current.parent),
             allow_multiple=False,
-            file_types=("TAcroMan profiles (*.json)", "All files (*.*)"),
+            file_types=("TAcroMan LaTeX profiles (*.json)", "All files (*.*)"),
         )
         return Path(selected[0]) if selected else None
 
@@ -1040,7 +1256,8 @@ class DesktopWebApi:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Manage profile-defined LaTeX command entries.")
-    parser.add_argument("--workspace", type=Path, help="Path to the TAcroMan workspace folder.")
+    parser.add_argument("workspace_file", nargs="?", type=Path, help="Open a workspace folder, manifest or participant.")
+    parser.add_argument("--workspace", type=Path, help="TAcroMan workspace folder, manifest or participant file.")
     parser.add_argument("--database", type=Path, help="Legacy JSON database offered for explicit import.")
     parser.add_argument("--output", type=Path, help="Path of the generated output file.")
     parser.add_argument("--profiles", type=Path, help="Optional JSON file with command-definition profiles.")
@@ -1075,7 +1292,7 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         webview, _window, api = _create_desktop(
-            workspace_path=args.workspace,
+            workspace_path=args.workspace_file or args.workspace,
             database_path=args.database,
             output_path=args.output,
             profiles_path=args.profiles,

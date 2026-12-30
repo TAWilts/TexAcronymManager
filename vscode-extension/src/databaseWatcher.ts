@@ -2,13 +2,14 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { DatabaseManager } from "./databaseManager";
 import {
+  checkSelection,
   desktopIntegrationStatePath,
   outputPathFromIntegrationState,
   readDesktopIntegrationState,
   workspacePathFromIntegrationState,
 } from "./desktopIntegration";
 import { generateWorkspaceOutput } from "./texGenerator";
-import { FRAGMENT_SUFFIX, MANIFEST_FILENAME, WorkspaceSnapshot } from "./workspace";
+import { DEVICE_PREFIX, FRAGMENT_SUFFIX, MANIFEST_FILENAME, WorkspaceSnapshot } from "./workspace";
 
 const RETRY_DELAYS = [0, 250, 500];
 
@@ -76,7 +77,7 @@ class ActiveWorkspaceWatcher implements vscode.Disposable {
     this.watchedPath = workspacePath;
     if (!workspacePath) return;
     const onChange = () => this.scheduleReload();
-    for (const pattern of [MANIFEST_FILENAME, `*${FRAGMENT_SUFFIX}`]) {
+    for (const pattern of [MANIFEST_FILENAME, `*${FRAGMENT_SUFFIX}`, `${DEVICE_PREFIX}*.json`]) {
       const watcher = vscode.workspace.createFileSystemWatcher(
         new vscode.RelativePattern(workspacePath, pattern),
         false,
@@ -90,6 +91,11 @@ class ActiveWorkspaceWatcher implements vscode.Disposable {
         watcher.onDidDelete(onChange),
       );
     }
+    const extras = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(workspacePath, "{*.vscode.json,tacroman-render-profiles.json}"),
+    );
+    const refresh = () => this.databases.clearCache();
+    this.watcherDisposables.push(extras, extras.onDidChange(refresh), extras.onDidCreate(refresh), extras.onDidDelete(refresh));
   }
 
   private scheduleStateReload(): void {
@@ -141,7 +147,9 @@ class ActiveWorkspaceWatcher implements vscode.Disposable {
         return;
       }
       this.lastWarning = "";
-      const outputPath = outputPathFromIntegrationState(await readDesktopIntegrationState());
+      const state = await readDesktopIntegrationState();
+      checkSelection(snapshot, state);
+      const outputPath = outputPathFromIntegrationState(state);
       if (outputPath) await generateWorkspaceOutput(snapshot.entries, outputPath, snapshot.profile);
     } catch (error) {
       const message = `TAcroMan workspace error: ${error instanceof Error ? error.message : String(error)}`;

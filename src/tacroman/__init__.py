@@ -3,4 +3,4 @@
 from .model import Acronym, CommandEntry
 
 __all__ = ["Acronym", "CommandEntry"]
-__version__ = "1.1.0"
+__version__ = "1.2.0"

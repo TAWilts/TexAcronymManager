@@ -159,7 +159,7 @@ def normalise_profile(profile: dict[str, object], *, language: str = "en") -> di
     return clean
 
 
-def _load_profile_file(path: Path, *, language: str) -> list[dict[str, object]]:
+def load_profile_file(path: Path, *, language: str) -> list[dict[str, object]]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
@@ -171,10 +171,10 @@ def _load_profile_file(path: Path, *, language: str) -> list[dict[str, object]]:
 
 def load_profiles(custom_path: Path | None = None, *, language: str = "en") -> list[dict[str, object]]:
     """Load bundled profiles and optionally merge a user file by profile ID."""
-    defaults = _load_profile_file(DEFAULT_PROFILES_PATH, language=language)
+    defaults = load_profile_file(DEFAULT_PROFILES_PATH, language=language)
     if custom_path is None or not custom_path.exists():
         return defaults
-    custom = _load_profile_file(custom_path, language=language)
+    custom = load_profile_file(custom_path, language=language)
     merged = {str(profile["id"]): profile for profile in defaults}
     for profile in custom:
         merged[str(profile["id"])] = profile

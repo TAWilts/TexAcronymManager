@@ -180,34 +180,57 @@ Install **TAcroMan** from the Visual Studio Code Extensions view.
 
 ### 2. Create or select a TAcroMan workspace
 
-On first use, TAcroMan creates `~/TAcroMan/workspace` and keeps the local
-UI/extension state in `~/TAcroMan/state.json`. A workspace contains one manifest
-with the shared render profile and one `*.tacroman.json` fragment per installation.
+Click **Open TAcroMan** in the Secondary Side Bar or press `Ctrl+Shift+P` and
+run **TAcroMan: Open TAcroMan**.
 
-1. Open the Command Palette with `Ctrl+Shift+P` and run
-   **TAcroMan: Open TAcroMan** or click **Open TAcroMan** in the sidebar.
-2. Create your first acronym entry in the integrated TAcroMan editor and save it.
+TAcroMan reopens the last workspace saved on this computer. With no saved
+workspace, it checks each local VS Code project root for a
+`.tacroman-workspace.json` manifest. It opens the workspace if exactly one
+root contains a manifest. If several match, use **TAcroMan: Select Workspace**
+to choose one. With no match, it opens or creates `~/TAcroMan/workspace`.
+Without a saved workspace, the desktop app checks its current working directory.
+Neither app searches subfolders.
 
-The extension reloads automatically. The generated `entries.tex` defaults to
-the current VS Code project folder and is updated after every conflict-free change.
+| Starting point | Action |
+| --- | --- |
+| An existing folder | Click **Open folder…** in the manager or run **TAcroMan: Select Workspace**. |
+| A manifest or participant file | Click **Open file…** or right-click `.tacroman-workspace.json` or `*.tacroman.json` in Explorer and choose **TAcroMan: Open Workspace from File**. |
+| A new project | Run **TAcroMan: Create Workspace** and choose a folder. |
 
-**Joining a workspace or importing old data**
+The manager opens the whole workspace. A participant file suggests its owner
+in the picker. Keep that file with its manifest and the other participants'
+files. Select your existing participant by name, filename and entry count, or
+choose **Create new participant…** if you need a separate, empty file.
 
-Run **TAcroMan: Select Workspace** from the Command Palette and select the shared
-folder. Use **TAcroMan: Import Existing Database** to copy an old schema-v1 or
-schema-v2 database into your own fragment. The source file is not modified.
-**Select Database** remains temporarily available as an alias.
+Save your first entry. On a fresh setup with a project open, the extension
+defaults to `entries.tex` in the project folder. Use
+**TAcroMan: Select Generated TeX Output** to pick a different file.
 
-### Working with multiple authors
+### Participants and LaTeX profiles
 
-Put the whole workspace in a shared drive, cloud-sync folder, or Git repository.
-Every installation creates and writes only its own readable fragment, such as
-`Peter_a8d99xQr.tacroman.json`; all foreign fragments remain read-only.
+A **participant** owns a file of entries. Use **Switch participant…** in the
+manager, **Switch participant** in the sidebar or **TAcroMan: Switch Participant**
+in the Command Palette to change whose entries you edit.
+**Rename** changes the display name and filename while keeping the same ID.
 
-Identical entries from several fragments appear and export once. If the same
-logical key has different fields, TAcroMan shows every variant and owner in the
-conflict center. Those entries are withheld from completion and Quick Fixes, and
-the last valid output stays unchanged until an owner resolves the conflict.
+The **LaTeX profile** controls the fields, validation and output for everyone.
+Choosing one in the manager saves it in the workspace manifest. To add formats,
+put a JSON array of LaTeX profiles in `tacroman-render-profiles.json` in the
+workspace folder. The desktop app also includes a profile editor.
+
+### Compare an older database
+
+The manager lists older `*.vscode.json` files in the workspace. They are never
+imported automatically. Select the destination workspace and participant,
+then use **Compare file…** or right-click the file in Explorer and choose
+**TAcroMan: Open Workspace from File**. For other schema-v1 or schema-v2
+databases such as `entries.json`, run **TAcroMan: Import Existing Database**.
+
+Check the preview against all participants. **Import new only** adds new
+entries to your participant. Identical entries and different versions of
+existing entries are skipped. Duplicate IDs in the source are rejected.
+Existing entries and the source file stay unchanged. Compare again if either
+the workspace or source changes before confirmation.
 
 ---
 
@@ -233,11 +256,53 @@ or open the TAcroMan sidebar and browse the merged workspace directly.
 
 ## 🔄 Live workspace synchronization
 
-The workspace manifest, every `*.tacroman.json` fragment, and the shared local
-`~/TAcroMan/state.json` are watched automatically. Events are debounced, temporary
-read failures are retried, and a periodic rescan catches missed cloud-sync events.
-Invalid workspace files block regeneration without discarding the last valid UI
-state or output file.
+The extension and desktop app share `~/TAcroMan/state.json` on this computer.
+The file records the device ID, active workspace and participant choice for
+each workspace. Never synchronize this file or copy it to a new computer.
+Share the entire workspace folder instead, including its hidden files.
+
+### Move editing to another computer
+
+Version 1.2.0 opens existing 1.1.0 workspaces and recognizes a participant
+matching the previous installation ID. Back up the folder and upgrade both
+apps on all devices first. Older versions ignore the new device markers.
+
+1. Save your changes, close VS Code and TAcroMan on the previous computer and
+   wait for the full workspace to synchronize on both devices.
+2. Open the workspace on the new computer. If the picker does not appear,
+   run **TAcroMan: Switch Participant**. Select your own participant and
+   confirm **Edit on this device**.
+3. Wait for the `.tacroman-device-<participant-id>.json` marker to synchronize.
+   Your participant becomes read-only on the previous device. Repeat these
+   steps to move editing back.
+
+Choosing an existing participant explicitly updates its marker without
+rewriting entries. A new participant gets a marker on the first write.
+Closing the app leaves the marker in place. Reopening a saved workspace
+does not reclaim editing access.
+
+The marker helps prevent accidental edits. Anyone with write access to the
+folder can choose a participant. Offline copies cannot detect each other.
+Edit each participant on one computer at a time. If using Git, share marker
+changes along with the entries.
+
+A temporary `.tacroman-write.lock` directory coordinates writes on the same
+filesystem. After a crash, remove an empty, stale lock directory only when
+both apps are closed on all devices and synchronization has finished. Keep
+the device markers.
+
+### Working with multiple authors
+
+Each author chooses their own participant. The extension watches the manifest,
+participant files, device markers and local state, and periodically checks
+for missed events. Invalid files or conflicts stop output generation while
+preserving the last valid output.
+
+Identical entries appear and export once. Deletion removes only your copy.
+Another participant's identical copy remains visible and read-only. For
+different versions of the same key, use **Resolve conflicts** in the manager.
+Conflicted entries are withheld from completion and Quick Fixes until their
+owners resolve the differences.
 
 ---
 
@@ -250,6 +315,8 @@ The sidebar provides quick access to the most common actions:
 - view the active workspace
 - search/filter acronyms
 - reload the workspace
+- **Open workspace from file**
+- **Switch participant**
 - select another workspace
 - insert singular or plural acronym commands
 
@@ -265,12 +332,17 @@ Open the Command Palette with `Ctrl+Shift+P` and search for **TAcroMan**.
 | --- | --- |
 | **TAcroMan: Check Current File for Acronyms** | Scan the active `.tex` file and review replacements interactively |
 | **TAcroMan: Open TAcroMan** | Open the integrated acronym manager |
-| **TAcroMan: Open Desktop Application** | Open the optional Python desktop application |
-| **TAcroMan: Select Workspace** | Open or create a workspace folder |
+| **TAcroMan: Open Desktop Application** | Open the optional desktop application |
+| **TAcroMan: Select Workspace** | Open an existing workspace folder |
+| **TAcroMan: Open Workspace from File** | Open a manifest or participant file, or compare an older VS Code database |
 | **TAcroMan: Create Workspace** | Create a workspace in a selected folder |
-| **TAcroMan: Rename Participant** | Rename your fragment while keeping its stable identity |
-| **TAcroMan: Import Existing Database** | Copy legacy entries into your fragment |
-| **TAcroMan: Select Database** | Temporary alias for workspace selection |
+| **TAcroMan: Switch Participant** | Choose an existing participant or create a new one |
+| **TAcroMan: Rename Participant** | Rename the selected participant while keeping its ID |
+| **TAcroMan: Import Existing Database** | Compare an older database and optionally add new entries |
+| **TAcroMan: Select Workspace (Legacy Alias)** | Compatibility command for `tacroman.selectDatabase` |
+| **TAcroMan: Select Generated TeX Output** | Choose an output file |
+| **TAcroMan: Filter Acronyms** | Search the sidebar list |
+| **TAcroMan: Clear Acronym Filter** | Restore the full list |
 | **TAcroMan: Reload Workspace** | Force the current workspace to reload |
 | **TAcroMan: Insert `\ac{...}`** | Insert the selected acronym in singular form |
 | **TAcroMan: Insert `\acp{...}`** | Insert the selected acronym in plural form |
@@ -363,22 +435,15 @@ Additional arguments passed when launching the desktop application.
 The VS Code extension is part of the larger
 [TAcroMan project](https://github.com/TAWilts/TexAcronymManager).
 
-The integrated editor and desktop application render the same shared web
-interface and manage the same workspace, profile, conflicts, and generated output:
+The integrated editor and desktop application share the same interface,
+workspace, participant selection, LaTeX profile and output settings. Install
+the optional desktop app from the
+[latest release](https://github.com/TAWilts/TexAcronymManager/releases/latest)
+or the Python `tacroman` package. Start it once from its permanent location
+before using **TAcroMan: Open Desktop Application**.
 
-```text
-Integrated editor ─┐          ┌─ Anna_xxxxxxxx.tacroman.json
-                   ├─ workspace ─ Peter_yyyyyyyy.tacroman.json ─ entries.tex
-Desktop app ───────┘          └─ .tacroman-workspace.json
-```
-
-The desktop host is installed with the Python `tacroman` package and uses
-pywebview for its native window. Its desktop-only menu includes the former
-file, profile, tool, language, and help actions. Profile editing, citation
-migration, and reference auditing run entirely in the shared Web interface.
-
-The workspace remains a folder of readable JSON files, with metadata markers that
-prevent unrelated JSON files from being interpreted as TAcroMan data.
+The desktop menu includes **LaTeX profiles → Edit active LaTeX profile…**,
+citation migration and reference auditing.
 
 ## 🧭 Roadmap
 
@@ -435,8 +500,8 @@ and builds the VSIX.
 ### Package version
 
 Set `vscode-extension/VERSION` to the same release version as the desktop app,
-for example `1.1.0`. Run `npm run package` from `vscode-extension/` to update
-the manifests and build `tacroman-vscode-1.1.0.vsix`. Rebuilding replaces the
+for example `1.2.0`. Run `npm run package` from `vscode-extension/` to update
+the manifests and build `tacroman-vscode-1.2.0.vsix`. Rebuilding replaces the
 previous local package without changing the version.
 
 Alternatively, from `vscode-extension/`:

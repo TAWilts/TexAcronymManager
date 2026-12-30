@@ -3,7 +3,7 @@
 
   const vscode = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null;
   const queuedDesktopMessages = [];
-  const host = window.tacromanHost || {
+  const bridge = window.tacromanHost || {
     postMessage(message) {
       if (vscode) {
         vscode.postMessage(message);
@@ -17,8 +17,17 @@
     },
   };
 
+  // The host checks both who was editing and which workspace revision was shown.
+  const host = {
+    postMessage(message) {
+      const actorId = snapshot?.owner?.installation_id;
+      bridge.postMessage(actorId ? { ...message, actorId } : message);
+    },
+  };
+
   const elements = {};
   let snapshot = null;
+  let picker = null;
   let selectedEntry = null;
   let pendingDelete = null;
   let deciding = false;
@@ -36,16 +45,27 @@
       menuFile: "File", openDatabase: "Open workspace…", newDatabase: "New workspace…",
       importDatabase: "Import existing database…",
       importTex: "Import TeX file…", writeOutput: "Write output file", exit: "Exit",
-      menuProfiles: "Profiles", editProfile: "Edit active profile…", selectProfiles: "Choose profile file…",
+      menuProfiles: "LaTeX profiles", editProfile: "Edit active LaTeX profile…", selectProfiles: "Choose LaTeX profile file…",
+      latexProfile: "LaTeX profile", profileHelp: "Choose the output format for everyone in this workspace.",
       menuTools: "Tools", citationMigration: "Migrate citation keys…", referenceAudit: "Audit references…",
       menuLanguage: "Language", menuHelp: "Help", help: "Help", about: "About TAcroMan", close: "Close",
       helpTitle: "TAcroMan help",
-      helpText: "Select or create a workspace and edit your entries in the form. Your installation writes only its own participant fragment; the shared profile and merged output apply to everyone. Profile and bibliography tools are available from the desktop menu.",
+      helpText: "Open the workspace folder, its .tacroman-workspace.json file or a participant’s .tacroman.json file. Choose your participant to edit your own entries. This computer remembers the choice for each workspace.\n\nThe LaTeX profile controls the output format for everyone. Profile files contain a list of formats.",
       aboutText: "TAcroMan merges profile-defined LaTeX entries from participant-owned workspace fragments.",
       windowHelp: "What is this window for?",
       generalHelpTooltip: "This window gives you a brief overview of the normal workflow. Read the instructions, close the window, then select a workspace to start editing.",
       aboutHelpTooltip: "This window explains the purpose of TAcroMan and the shared workspace model. No action is required.",
-      databaseLabel: "Workspace:", participantLabel: "Participant:", outputLabel: "Output:", selectDatabase: "Select workspace",
+      databaseLabel: "Workspace:", participantLabel: "Participant:", outputLabel: "Output:", selectDatabase: "Open folder…",
+      openWorkspaceFile: "Open file…", workspaceFileTitle: "Open a workspace manifest or participant file…",
+      switchParticipant: "Switch participant…", rename: "Rename", chooseParticipant: "Choose a participant",
+      participantHelp: "Choose your own participant or start with an empty file. This computer remembers your choice for this workspace.",
+      currentParticipant: "Current", participantEntries: "{count} entries", participantEntry: "1 entry",
+      newParticipant: "Create a new participant", useParticipant: "Use participant", takeOver: "Move editing here",
+      oneDevice: "Edit your entries on one computer at a time. Wait for synchronization before changing computers.",
+      otherDevice: "Another computer has editing access. Moving it here will make the other copy read-only after synchronization.",
+      confirmHandoff: "I stopped editing on the other computer and waited for synchronization.",
+      readOnlyParticipant: "Read-only. Choose a participant to edit on this computer.",
+      legacyCount: "Older VS Code files found ({count})", compareLegacy: "Compare file…",
       renameParticipant: "Rename participant", participantPrompt: "Participant name",
       conflictCenter: "Workspace conflicts", openConflicts: "Resolve conflicts",
       conflictHelp: "Different participant fragments contain the same profile key with different values. Edit, align, rename, or delete only your own variant. Output remains at the last conflict-free state.",
@@ -60,10 +80,13 @@
       unsaved: "Unsaved changes", saved: "Saved", reloaded: "Workspace reloaded", ready: "Ready",
       saving: "Saving…", deleting: "Deleting…", deleteConfirm: "Delete this entry?", changingProfile: "Changing profile…",
       importing: "Importing…",
-      importPreview: "Import {count} entries from {path}?\n\nIdentical duplicates: {duplicates}\nConflicts after import: {conflicts}\n\nOnly your participant fragment will be changed.",
+      importPreview: "Compare with workspace", newItems: "New entries", identicalItems: "Identical entries skipped",
+      changedItems: "Different versions skipped", importNew: "Import new entries",
+      importTarget: "Add only new entries to {name}. Existing entries and the source file will stay unchanged.",
+      nothingToImport: "No new entries to import. All files remain unchanged.",
       legacySetup: "TAcroMan now uses workspace folders. Your previous database was found at:\n\n{path}\n\nSelect it now for an explicit import? The original file will remain unchanged.",
-      profileEditorTitle: "Edit profiles", citationToolTitle: "Migrate citation keys",
-      auditToolTitle: "Audit references", profileFile: "Profile file", duplicateProfile: "Duplicate profile",
+      profileEditorTitle: "Edit LaTeX profiles", citationToolTitle: "Migrate citation keys",
+      auditToolTitle: "Audit references", profileFile: "LaTeX profile file", duplicateProfile: "Duplicate profile",
       profileEditorHelp: "Use this window to define how TAcroMan stores and renders command types.\n\n1. Select an existing profile or duplicate one.\n2. Edit its metadata, output settings, and command schema.\n3. Save the profile. TAcroMan validates it and immediately regenerates the output with the selected profile.",
       citationToolHelp: "Use this window when citation keys changed between two bibliography files.\n\n1. Select the old and new bibliography.\n2. Analyse the proposed mappings and correct them if necessary.\n3. Add the TeX files or a project folder.\n4. Keep backups enabled and update the TeX files.",
       auditToolHelp: "Use this window to check which bibliography entries are used in a LaTeX project.\n\n1. Select the project folder.\n2. Select one of the discovered bibliography files.\n3. Run the audit.\n4. Review used, unused, and unknown citation keys; use the search field to narrow the results.",
@@ -84,23 +107,34 @@
       mappingConflict: "Conflicting mappings for", deleted: "Entry deleted",
       deleteCopy: "Only your copy will be deleted. Other copies will remain visible.",
       copyDeleted: "Your copy was deleted. Another copy remains visible.",
-      readOnlyEntry: "Read-only. This entry belongs to another installation.",
+      readOnlyEntry: "Read-only. This entry belongs to another participant.",
       exitConfirm: "Close TAcroMan?",
     },
     de: {
       menuFile: "Datei", openDatabase: "Workspace öffnen…", newDatabase: "Neuer Workspace…",
       importDatabase: "Bestehende Datenbank importieren…",
       importTex: "TeX-Datei importieren…", writeOutput: "Ausgabedatei schreiben", exit: "Beenden",
-      menuProfiles: "Profile", editProfile: "Aktives Profil bearbeiten…", selectProfiles: "Profildatei auswählen…",
+      menuProfiles: "LaTeX-Profile", editProfile: "Aktives LaTeX-Profil bearbeiten…", selectProfiles: "LaTeX-Profildatei auswählen…",
+      latexProfile: "LaTeX-Profil", profileHelp: "Wähle das Ausgabeformat für alle Teilnehmer dieses Workspace.",
       menuTools: "Werkzeuge", citationMigration: "Zitationsschlüssel migrieren…", referenceAudit: "Referenzen prüfen…",
       menuLanguage: "Sprache", menuHelp: "Hilfe", help: "Hilfe", about: "Über TAcroMan", close: "Schließen",
       helpTitle: "TAcroMan-Hilfe",
-      helpText: "Wähle oder erstelle einen Workspace und bearbeite deine Einträge in der Eingabemaske. Deine Installation schreibt nur ihr eigenes Teilnehmerfragment; gemeinsames Profil und zusammengeführte Ausgabe gelten für alle. Profil- und Literaturwerkzeuge findest du im Desktop-Menü.",
+      helpText: "Öffne den Workspace-Ordner, die Datei .tacroman-workspace.json oder eine Teilnehmerdatei mit der Endung .tacroman.json. Wähle deinen Teilnehmer, um deine Einträge zu bearbeiten. Dieser Rechner merkt sich die Auswahl für jeden Workspace.\n\nDas LaTeX-Profil bestimmt das Ausgabeformat für alle Teilnehmer. Eine Profildatei enthält eine Liste von Ausgabeformaten.",
       aboutText: "TAcroMan führt profildefinierte LaTeX-Einträge aus nutzereigenen Workspace-Fragmenten zusammen.",
       windowHelp: "Wofür ist dieses Fenster da?",
       generalHelpTooltip: "Dieses Fenster gibt dir einen kurzen Überblick über den normalen Arbeitsablauf. Lies die Hinweise, schließe das Fenster und wähle danach einen Workspace aus, um mit der Bearbeitung zu beginnen.",
       aboutHelpTooltip: "Dieses Fenster erklärt den Zweck von TAcroMan und das gemeinsame Workspace-Modell. Du musst hier nichts einstellen.",
-      databaseLabel: "Workspace:", participantLabel: "Teilnehmer:", outputLabel: "Ausgabe:", selectDatabase: "Workspace auswählen",
+      databaseLabel: "Workspace:", participantLabel: "Teilnehmer:", outputLabel: "Ausgabe:", selectDatabase: "Ordner öffnen…",
+      openWorkspaceFile: "Datei öffnen…", workspaceFileTitle: "Workspace- oder Teilnehmerdatei öffnen…",
+      switchParticipant: "Teilnehmer wechseln…", rename: "Umbenennen", chooseParticipant: "Teilnehmer wählen",
+      participantHelp: "Wähle deinen Teilnehmer oder starte mit einer leeren Datei. Dieser Rechner merkt sich die Auswahl für diesen Workspace.",
+      currentParticipant: "Aktiv", participantEntries: "{count} Einträge", participantEntry: "1 Eintrag",
+      newParticipant: "Neuen Teilnehmer anlegen", useParticipant: "Teilnehmer verwenden", takeOver: "Bearbeitung übernehmen",
+      oneDevice: "Bearbeite deine Einträge immer nur auf einem Rechner. Warte vor dem Wechsel, bis die Synchronisierung abgeschlossen ist.",
+      otherDevice: "Die Bearbeitung ist auf einem anderen Rechner aktiv. Nach der Übernahme und der Synchronisierung kann der andere Rechner nur noch lesen.",
+      confirmHandoff: "Ich habe die Bearbeitung auf dem anderen Rechner beendet und die Synchronisierung abgewartet.",
+      readOnlyParticipant: "Schreibgeschützt. Wähle einen Teilnehmer, um auf diesem Rechner zu bearbeiten.",
+      legacyCount: "Ältere VS-Code-Dateien gefunden ({count})", compareLegacy: "Datei vergleichen…",
       renameParticipant: "Teilnehmer umbenennen", participantPrompt: "Teilnehmername",
       conflictCenter: "Workspace-Konflikte", openConflicts: "Konflikte lösen",
       conflictHelp: "Verschiedene Teilnehmerfragmente enthalten denselben Profilschlüssel mit unterschiedlichen Werten. Du kannst nur deine eigene Variante bearbeiten, angleichen, umbenennen oder löschen. Die letzte konfliktfreie Ausgabe bleibt bestehen.",
@@ -116,10 +150,13 @@
       unsaved: "Ungespeicherte Änderungen", saved: "Gespeichert", reloaded: "Workspace neu geladen", ready: "Bereit",
       saving: "Wird gespeichert…", deleting: "Wird gelöscht…", deleteConfirm: "Diesen Eintrag löschen?", changingProfile: "Profil wird gewechselt…",
       importing: "Import läuft…",
-      importPreview: "{count} Einträge aus {path} importieren?\n\nIdentische Duplikate: {duplicates}\nKonflikte nach dem Import: {conflicts}\n\nNur dein eigenes Teilnehmerfragment wird geändert.",
+      importPreview: "Mit dem Workspace vergleichen", newItems: "Neue Einträge", identicalItems: "Identische Einträge übersprungen",
+      changedItems: "Abweichende Einträge übersprungen", importNew: "Neue Einträge importieren",
+      importTarget: "Nur neue Einträge zu {name} hinzufügen. Vorhandene Einträge und die Quelldatei bleiben unverändert.",
+      nothingToImport: "Keine neuen Einträge zum Importieren. Alle Dateien bleiben unverändert.",
       legacySetup: "TAcroMan verwendet jetzt Workspace-Ordner. Deine bisherige Datenbank wurde hier gefunden:\n\n{path}\n\nMöchtest du sie jetzt ausdrücklich importieren? Die Ursprungsdatei bleibt unverändert.",
-      profileEditorTitle: "Profile bearbeiten", citationToolTitle: "Zitationsschlüssel migrieren",
-      auditToolTitle: "Referenzen prüfen", profileFile: "Profildatei", duplicateProfile: "Profil duplizieren",
+      profileEditorTitle: "LaTeX-Profile bearbeiten", citationToolTitle: "Zitationsschlüssel migrieren",
+      auditToolTitle: "Referenzen prüfen", profileFile: "LaTeX-Profildatei", duplicateProfile: "Profil duplizieren",
       profileEditorHelp: "In diesem Fenster legst du fest, wie TAcroMan Befehlstypen speichert und ausgibt.\n\n1. Wähle ein vorhandenes Profil oder dupliziere es.\n2. Bearbeite Metadaten, Ausgabeoptionen und das Befehlsschema.\n3. Speichere das Profil. TAcroMan prüft es und erzeugt die Ausgabe sofort mit dem gewählten Profil neu.",
       citationToolHelp: "Dieses Fenster verwendest du, wenn sich Zitationsschlüssel zwischen zwei Bibliographien geändert haben.\n\n1. Wähle die alte und die neue Bibliographie.\n2. Analysiere die vorgeschlagenen Zuordnungen und korrigiere sie bei Bedarf.\n3. Füge die TeX-Dateien oder einen Projektordner hinzu.\n4. Lasse die Sicherungen aktiviert und aktualisiere die TeX-Dateien.",
       auditToolHelp: "Mit diesem Fenster prüfst du, welche Bibliographieeinträge in einem LaTeX-Projekt verwendet werden.\n\n1. Wähle den Projektordner.\n2. Wähle eine der gefundenen Bibliographiedateien.\n3. Starte die Prüfung.\n4. Kontrolliere verwendete, ungenutzte und unbekannte Zitationsschlüssel; mit der Suche grenzt du die Ergebnisse ein.",
@@ -140,7 +177,7 @@
       mappingConflict: "Widersprüchliche Zuordnungen für", deleted: "Eintrag gelöscht",
       deleteCopy: "Nur deine Kopie wird gelöscht. Andere Kopien bleiben sichtbar.",
       copyDeleted: "Deine Kopie wurde gelöscht. Eine weitere Kopie bleibt sichtbar.",
-      readOnlyEntry: "Schreibgeschützt. Dieser Eintrag gehört zu einer anderen Installation.",
+      readOnlyEntry: "Schreibgeschützt. Dieser Eintrag gehört zu einem anderen Teilnehmer.",
       exitConfirm: "TAcroMan schließen?",
     },
   };
@@ -152,6 +189,10 @@
   function applyLanguage(nextLanguage) {
     language = nextLanguage === "de" ? "de" : "en";
     document.documentElement.lang = language;
+    elements.profileSelect.title = text("profileHelp");
+    elements.selectWorkspaceFile.title = text("workspaceFileTitle");
+    elements.selectDatabase.title = text("openDatabase");
+    elements.renameParticipant.title = text("renameParticipant");
     for (const node of document.querySelectorAll("[data-text]")) {
       node.textContent = text(node.dataset.text);
     }
@@ -317,6 +358,11 @@
     status.id = "profile-status";
     const actions = el("div", "tool-actions");
     actions.append(toolButton("saveProfile", () => {
+      if (profileEditorState.stale || snapshot?.readOnly || deferredSnapshot) {
+        status.textContent = text("conflict");
+        status.dataset.kind = "error";
+        return;
+      }
       let commandSchema;
       try {
         commandSchema = JSON.parse(profileFormValue("profile-commands"));
@@ -582,6 +628,7 @@
     for (const entry of entries) {
       const button = el("button", `entry-row${entry === selectedEntry ? " selected" : ""}`);
       button.type = "button";
+      button.disabled = Boolean(deferredSnapshot);
       button.addEventListener("click", () => selectEntry(entry));
       const title = el("span", "entry-title", primaryValue(entry) || text("untitled"));
       const details = el("span", "entry-details", secondaryValue(entry));
@@ -632,8 +679,9 @@
       elements.command.prepend(unsupported);
     }
     elements.formTitle.textContent = entry ? text("editEntry") : text("newEntry");
-    const editable = !entry || entry.editable !== false;
-    elements.formDescription.textContent = !editable ? text("readOnlyEntry")
+    const editable = !snapshot.readOnly && entry?.editable !== false;
+    elements.formDescription.textContent = snapshot.readOnly ? text("readOnly")
+      : !editable ? text("readOnlyEntry")
       : command?.description || (entry ? text("unsupported") : "");
     elements.deleteButton.hidden = !entry || !editable;
     elements.saveButton.disabled = !command || !editable;
@@ -688,8 +736,9 @@
         new Set(conflict.variants.map((variant) => variant.values?.[field] || "")).size > 1
       ));
       for (const variant of conflict.variants) {
-        const card = el("article", `conflict-variant${variant.editable ? " own" : ""}`);
-        card.append(el("h4", "", `${variant.owner} · ${variant.fragment}${variant.editable ? " · " + text("actionRequired") : " · " + text("readOnly")}`));
+        const editable = variant.editable && !snapshot.readOnly;
+        const card = el("article", `conflict-variant${editable ? " own" : ""}`);
+        card.append(el("h4", "", `${variant.owner} · ${variant.fragment} · ${text(editable ? "actionRequired" : "readOnly")}`));
         card.append(el("div", "entry-command", variant.commandId));
         const values = el("dl", "conflict-values");
         for (const key of fieldNames) {
@@ -698,7 +747,7 @@
         }
         card.append(values);
         const actions = el("div", "tool-actions");
-        if (variant.editable) {
+        if (editable) {
           const edit = el("button", "button secondary", text("editOwn"));
           edit.type = "button";
           edit.addEventListener("click", () => editConflictVariant(variant));
@@ -709,7 +758,7 @@
           remove.type = "button";
           remove.addEventListener("click", () => deleteEntry(variant, true));
           actions.append(edit, changeKey, remove);
-        } else if (conflict.localUids?.length) {
+        } else if (conflict.localUids?.length && !snapshot.readOnly) {
           const align = el("button", "button secondary", text("alignVariant"));
           align.type = "button";
           align.addEventListener("click", () => alignConflict(conflict, variant));
@@ -731,7 +780,114 @@
     if (answer === "skip") host.postMessage({ type: "dismissLegacySetup" });
   }
 
+  function showParticipantPicker(message) {
+    if (picker || deferredSnapshot || deciding) {
+      host.postMessage({ type: "cancelParticipant", token: message.token });
+      return;
+    }
+    picker = message;
+    elements.participantWorkspace.textContent = message.workspacePath;
+    elements.participantOptions.replaceChildren();
+    elements.participantInput.value = "";
+    for (const person of [...message.participants, { id: "new", name: text("newParticipant") }]) {
+      const option = el("label", "participant-option");
+      const radio = el("input");
+      radio.type = "radio";
+      radio.name = "participant";
+      radio.value = person.id;
+      radio.checked = person.id === message.suggestedId;
+      const description = el("span");
+      const current = person.id === message.currentId;
+      description.append(el("strong", "", person.name + (current ? " · " + text("currentParticipant") : "")));
+      if (person.id !== "new") {
+        const count = person.count === 1 ? text("participantEntry")
+          : text("participantEntries").replace("{count}", String(person.count));
+        description.append(el("small", "", count + " · " + person.filename));
+      }
+      option.append(radio, description);
+      elements.participantOptions.append(option);
+    }
+    updateParticipantChoice();
+    elements.participantDialog.showModal();
+  }
+
+  function updateParticipantChoice() {
+    const id = elements.participantForm.elements.participant.value;
+    const selected = picker.participants.find((person) => person.id === id);
+    const creating = id === "new";
+    elements.handoffCheckbox.checked = false;
+    elements.handoffConfirmation.hidden = !selected?.otherDevice;
+    elements.participantNameField.hidden = !creating;
+    elements.participantWarning.textContent = selected ? text(selected.otherDevice ? "otherDevice" : "oneDevice") : "";
+    elements.participantAccept.textContent = text(creating ? "newParticipant" : selected?.otherDevice ? "takeOver" : "useParticipant");
+    validateParticipantChoice();
+  }
+
+  function validateParticipantChoice() {
+    const id = elements.participantForm.elements.participant.value;
+    elements.participantAccept.disabled = !id || (id === "new" && !elements.participantInput.value.trim())
+      || (!elements.handoffConfirmation.hidden && !elements.handoffCheckbox.checked);
+  }
+
+  function finishParticipantPicker(confirmed) {
+    if (!picker) return;
+    const { token } = picker;
+    picker = null;
+    elements.participantDialog.close();
+    if (!confirmed) {
+      host.postMessage({ type: "cancelParticipant", token });
+      return;
+    }
+    const participantId = elements.participantForm.elements.participant.value;
+    const choice = participantId === "new" ? { displayName: elements.participantInput.value.trim() } : { participantId };
+    if (elements.handoffCheckbox.checked) choice.confirmHandoff = true;
+    host.postMessage({ type: "selectParticipant", token, ...choice });
+  }
+
+  async function showImportPreview(message) {
+    if (!snapshot || snapshot.readOnly || deferredSnapshot || message.revision !== snapshot.revision) return;
+    const changed = message.changed || [];
+    const added = message.added || [];
+    const details = [
+      message.path,
+      text("newItems") + " (" + message.importedCount + ")",
+      added.join(", "),
+      text("identicalItems") + " (" + message.identicalDuplicates + ")",
+      text("changedItems") + " (" + changed.length + ")",
+      changed.join(", "),
+      "",
+      message.importedCount ? text("importTarget").replace("{name}", () => snapshot.owner.display_name)
+        : text("nothingToImport"),
+    ].join("\n");
+    if (!message.importedCount) {
+      showInfo(text("importPreview"), details, "nothingToImport");
+      setStatus(text("nothingToImport"));
+    } else if (await ask(text("importPreview"), details, "importNew")) {
+      host.postMessage({ type: "commitDatabaseImport", token: message.token, revision: message.revision });
+      setStatus(text("importing"), "info");
+    }
+  }
+
+  function updateWriteAccess(locked) {
+    elements.openConflicts.disabled = Boolean(deferredSnapshot);
+    for (const control of [elements.profileSelect, elements.renameParticipant, elements.newButton, elements.compareLegacy,
+      elements.menuImportDatabase, elements.menuImportTex, elements.menuEditProfile, elements.menuSelectProfiles]) {
+      control.disabled = locked;
+    }
+    if (locked) {
+      elements.saveButton.disabled = true;
+      elements.deleteButton.hidden = true;
+      elements.command.disabled = true;
+      for (const input of elements.formFields.querySelectorAll("input, textarea")) input.readOnly = true;
+    }
+  }
+
   function renderWorkspaceState(next) {
+    elements.participantNotice.hidden = !next.readOnly;
+    const files = next.legacyFiles || [];
+    elements.legacyFiles.hidden = files.length === 0;
+    elements.legacySummary.textContent = text("legacyCount").replace("{count}", String(files.length));
+    elements.legacyList.replaceChildren(...files.map((file) => el("li", "", file)));
     elements.outputPath.textContent = next.outputPath || text("noOutput");
     elements.workspaceConflicts.hidden = !next.conflicts?.length && !next.workspaceError;
     elements.workspaceConflictText.textContent = next.workspaceError
@@ -740,19 +896,31 @@
     elements.openConflicts.hidden = !next.conflicts?.length;
   }
 
+  function sameSelection(current, next) {
+    return current && current.workspacePath === next.workspacePath && current.fragmentPath === next.fragmentPath
+      && current.owner?.installation_id === next.owner?.installation_id;
+  }
+
   function applySnapshot(next, reason) {
-    const sameWorkspace = snapshot && snapshot.workspacePath === next.workspacePath
-      && snapshot.fragmentPath === next.fragmentPath;
+    const sameWorkspace = sameSelection(snapshot, next);
     // A watcher can repeat the last response. Don't reset drafts, dialogs or errors.
-    const latest = dirty && deferredSnapshot || snapshot;
-    if (reason === "external" && sameWorkspace && latest.revision === next.revision && latest.language === next.language) {
+    const latest = deferredSnapshot || snapshot;
+    if (reason === "external" && next !== deferredSnapshot && sameSelection(latest, next) && latest.revision === next.revision
+        && latest.language === next.language && latest.readOnly === next.readOnly
+        && latest.workspaceError === next.workspaceError && JSON.stringify(latest.profiles) === JSON.stringify(next.profiles)) {
       latest.outputPath = next.outputPath;
-      renderWorkspaceState(next);
+      latest.legacyFiles = next.legacyFiles;
+      if (!deferredSnapshot) renderWorkspaceState(next);
       return;
     }
+    if (reason === "external" && profileEditorState) profileEditorState.stale = true;
     if (elements.actionDialog.open) elements.actionDialog.close();
+    if (picker) finishParticipantPicker(false);
+    if (elements.conflictDialog.open) elements.conflictDialog.close();
     if (dirty && reason === "external") {
       deferredSnapshot = next;
+      renderList();
+      updateWriteAccess(true);
       elements.conflict.hidden = false;
       setStatus(text("conflict"), "warning");
       return;
@@ -763,7 +931,7 @@
     snapshot = next;
     deferredSnapshot = null;
     applyLanguage(next.language || language);
-    if (next.legacyDatabasePath && promptedLegacyPath !== next.legacyDatabasePath) {
+    if (!next.readOnly && next.legacyDatabasePath && promptedLegacyPath !== next.legacyDatabasePath) {
       promptedLegacyPath = next.legacyDatabasePath;
       void offerLegacyImport(next);
     }
@@ -771,7 +939,7 @@
     elements.databasePath.textContent = next.workspacePath;
     elements.databasePath.title = next.workspacePath;
     elements.participantName.textContent = next.owner?.display_name || "";
-    elements.fragmentPath.textContent = next.fragmentPath || "";
+    elements.fragmentPath.textContent = next.fragmentPath?.split(/[\\/]/).pop() || "";
     elements.fragmentPath.title = next.fragmentPath || "";
     renderWorkspaceState(next);
     elements.profileSelect.replaceChildren();
@@ -788,6 +956,7 @@
     dirty = false;
     renderList();
     renderForm();
+    updateWriteAccess(Boolean(next.readOnly));
     if (!sameWorkspace) pendingDelete = null;
     if (reason === "mutation" && pendingDelete
         && !next.entries.some((entry) => entry.localUid === pendingDelete.uid)
@@ -801,7 +970,7 @@
 
   function saveEntry(event) {
     event.preventDefault();
-    if (!snapshot || selectedEntry?.editable === false || pendingDelete) return;
+    if (!snapshot || snapshot.readOnly || deferredSnapshot || selectedEntry?.editable === false || pendingDelete) return;
     const values = {};
     for (const control of elements.formFields.querySelectorAll("input, textarea")) {
       values[control.name] = control.value;
@@ -819,7 +988,7 @@
   }
 
   async function deleteEntry(entry, conflict = false) {
-    if (!snapshot || !entry || entry.editable === false || pendingDelete) return;
+    if (!snapshot || snapshot.readOnly || deferredSnapshot || !entry || entry.editable === false || pendingDelete) return;
     const uid = entry.localUid || entry.uid;
     if (!uid) return;
     const revision = snapshot.revision;
@@ -845,6 +1014,10 @@
       "menu-language-de", "menu-language-en", "menu-help", "menu-about", "info-dialog", "info-title", "info-content",
       "info-help", "info-help-tooltip", "tool-dialog", "tool-title", "tool-body", "tool-close", "tool-help", "tool-help-tooltip",
       "action-dialog", "action-title", "action-message", "action-input", "action-cancel", "action-alternate", "action-accept",
+      "switch-participant", "select-workspace-file", "menu-open-workspace-file", "participant-notice", "participant-dialog",
+      "participant-workspace", "participant-form", "participant-options", "participant-name-field", "participant-input",
+      "participant-warning", "handoff-confirmation", "handoff-checkbox", "participant-cancel", "participant-accept",
+      "legacy-files", "legacy-summary", "legacy-list", "compare-legacy",
     ]) elements[id.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = document.getElementById(id);
 
     elements.actionCancel.addEventListener("click", () => elements.actionDialog.close());
@@ -878,7 +1051,28 @@
         if (!dirty || await confirmDiscard()) action();
       };
     }
-    elements.selectDatabase.addEventListener("click", afterDiscard(() => host.postMessage({ type: "selectDatabase" })));
+    function bindSelection(button, type) {
+      button.addEventListener("click", afterDiscard(() => host.postMessage({ type, revision: snapshot?.revision })));
+    }
+    bindSelection(elements.selectDatabase, "selectDatabase");
+    bindSelection(elements.menuOpenDatabase, "selectDatabase");
+    bindSelection(elements.selectWorkspaceFile, "selectWorkspaceFile");
+    bindSelection(elements.menuOpenWorkspaceFile, "selectWorkspaceFile");
+    bindSelection(elements.switchParticipant, "chooseParticipant");
+    bindSelection(elements.compareLegacy, "importDatabase");
+    bindSelection(elements.menuImportDatabase, "importDatabase");
+    elements.participantOptions.addEventListener("change", updateParticipantChoice);
+    elements.participantInput.addEventListener("input", validateParticipantChoice);
+    elements.handoffCheckbox.addEventListener("change", validateParticipantChoice);
+    elements.participantDialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      finishParticipantPicker(false);
+    });
+    elements.participantCancel.addEventListener("click", () => finishParticipantPicker(false));
+    elements.participantForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (!elements.participantAccept.disabled) finishParticipantPicker(true);
+    });
     elements.renameParticipant.addEventListener("click", async () => {
       if (!snapshot || (dirty && !await confirmDiscard())) return;
       const initialValue = snapshot.owner?.display_name || "";
@@ -888,12 +1082,7 @@
     });
     elements.selectOutput.addEventListener("click", afterDiscard(() => host.postMessage({ type: "selectOutput" })));
     elements.openDesktop.addEventListener("click", () => host.postMessage({ type: "openDesktop" }));
-    elements.menuOpenDatabase.addEventListener("click", afterDiscard(() => host.postMessage({ type: "selectDatabase" })));
     elements.menuNewDatabase.addEventListener("click", afterDiscard(() => host.postMessage({ type: "newDatabase" })));
-    elements.menuImportDatabase.addEventListener("click", afterDiscard(() => {
-      host.postMessage({ type: "importDatabase", revision: snapshot?.revision });
-      setStatus(text("importing"), "info");
-    }));
     elements.menuImportTex.addEventListener("click", async () => {
       if (!snapshot || (dirty && !await confirmDiscard())) return;
       const hasLocalEntries = snapshot.entries.some((entry) => entry.editable !== false)
@@ -967,20 +1156,8 @@
     window.addEventListener("message", async (event) => {
       const message = event.data;
       if (message?.type === "snapshot") applySnapshot(message.snapshot, message.reason);
-      if (message?.type === "importPreview") {
-        const conflictLabel = message.conflicts?.length ? message.conflicts.join(", ") : "0";
-        const prompt = text("importPreview")
-          .replace("{count}", String(message.importedCount))
-          .replace("{path}", message.path)
-          .replace("{duplicates}", String(message.identicalDuplicates))
-          .replace("{conflicts}", conflictLabel);
-        if (await ask(text("importDatabase"), prompt, "importAction")) {
-          host.postMessage({ type: "commitDatabaseImport", token: message.token, revision: message.revision });
-          setStatus(text("importing"), "info");
-        } else if (snapshot?.revision === message.revision && !deferredSnapshot) {
-          setStatus(text("ready"), "info");
-        }
-      }
+      if (message?.type === "participantPicker") showParticipantPicker(message);
+      if (message?.type === "importPreview") await showImportPreview(message);
       if (message?.type === "error") {
         pendingDelete = null;
         setStatus(message.message, "error");
@@ -1038,7 +1215,7 @@
       }
     });
     window.addEventListener("pywebviewready", () => {
-      while (queuedDesktopMessages.length) host.postMessage(queuedDesktopMessages.shift());
+      while (queuedDesktopMessages.length) bridge.postMessage(queuedDesktopMessages.shift());
     });
     host.postMessage({ type: "ready" });
   }

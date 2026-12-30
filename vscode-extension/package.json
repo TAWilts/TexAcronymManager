@@ -2,7 +2,7 @@
   "name": "tacroman-vscode",
   "displayName": "TAcroMan",
   "description": "Smart LaTeX acronym completion, shared multiuser workspaces, conflict handling, and interactive replacement.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "publisher": "tawilts",
   "license": "MIT",
   "engines": {
@@ -40,7 +40,10 @@
   ],
   "activationEvents": [
     "onLanguage:latex",
+    "workspaceContains:.tacroman-workspace.json",
     "onCommand:tacroman.selectWorkspace",
+    "onCommand:tacroman.switchParticipant",
+    "onCommand:tacroman.openWorkspaceFile",
     "onCommand:tacroman.createWorkspace",
     "onCommand:tacroman.selectDatabase",
     "onCommand:tacroman.renameParticipant",
@@ -63,6 +66,16 @@
         "command": "tacroman.selectWorkspace",
         "title": "TAcroMan: Select Workspace",
         "icon": "$(folder-opened)"
+      },
+      {
+        "command": "tacroman.switchParticipant",
+        "title": "TAcroMan: Switch Participant",
+        "icon": "$(person)"
+      },
+      {
+        "command": "tacroman.openWorkspaceFile",
+        "title": "TAcroMan: Open Workspace from File",
+        "icon": "$(file-symlink-file)"
       },
       {
         "command": "tacroman.createWorkspace",
@@ -272,6 +285,16 @@
           "command": "tacroman.checkAcronyms",
           "when": "view == tacroman.acronymExplorer",
           "group": "navigation@0"
+        },
+        {
+          "command": "tacroman.openWorkspaceFile",
+          "when": "view == tacroman.acronymExplorer",
+          "group": "tacroman@2"
+        },
+        {
+          "command": "tacroman.switchParticipant",
+          "when": "view == tacroman.acronymExplorer",
+          "group": "tacroman@3"
         }
       ],
       "view/item/context": [
@@ -284,6 +307,13 @@
           "command": "tacroman.insertAcronymPlural",
           "when": "view == tacroman.acronymExplorer && viewItem == tacroman.acronym",
           "group": "navigation@2"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "tacroman.openWorkspaceFile",
+          "when": "resourceScheme == file && resourceFilename =~ /^(\\.tacroman-workspace|.+\\.tacroman|.+\\.vscode)\\.json$/i",
+          "group": "navigation@20"
         }
       ]
     }

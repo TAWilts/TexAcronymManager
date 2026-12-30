@@ -5,7 +5,7 @@ import { matchesQuery, rankCandidatesForQuery } from "./database";
 import { DatabaseManager } from "./databaseManager";
 import {
   desktopLaunchArguments,
-  installationIdFromIntegrationState,
+  checkWritable,
   readDesktopIntegrationState,
   readDesktopLauncher,
   updateDesktopIntegrationState,
@@ -406,6 +406,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       { providedCodeActionKinds: TAcroManCodeActionProvider.providedCodeActionKinds },
     ),
     vscode.commands.registerCommand("tacroman.selectWorkspace", () => databases.selectWorkspace()),
+    vscode.commands.registerCommand("tacroman.openWorkspaceFile", async (uri?: vscode.Uri) => {
+      if (await databases.openWorkspaceFile(uri instanceof vscode.Uri ? uri : undefined)) {
+        await TAcroManManagerPanel.show(context, databases);
+      }
+    }),
+    vscode.commands.registerCommand("tacroman.switchParticipant", () => databases.switchParticipant()),
     vscode.commands.registerCommand("tacroman.createWorkspace", () => databases.createNewWorkspace()),
     vscode.commands.registerCommand("tacroman.selectDatabase", () => databases.selectWorkspace()),
     vscode.commands.registerCommand("tacroman.selectOutput", () => databases.selectOutput()),
@@ -417,17 +423,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("tacroman.openDesktop", () => openDesktopTAcroMan(databases)),
     vscode.commands.registerCommand("tacroman.renameParticipant", async () => {
       const workspace = await databases.loadWorkspace();
-      const state = await readDesktopIntegrationState();
-      const installationId = installationIdFromIntegrationState(state);
-      if (!workspace || !installationId) return;
+      if (!workspace) return;
       const displayName = await vscode.window.showInputBox({
         title: "Rename TAcroMan participant",
         value: workspace.localOwner.display_name,
         validateInput: (value) => value.trim() ? undefined : "Enter a participant name.",
       });
       if (!displayName?.trim()) return;
-      const renamed = await renameParticipant(workspace.workspacePath, installationId, workspace.revision, displayName);
-      await updateDesktopIntegrationState({ fragmentPath: renamed.localFragmentPath });
+      const state = await readDesktopIntegrationState();
+      const { participantId, deviceId } = checkWritable(workspace, state);
+      const renamed = await renameParticipant(workspace.workspacePath, participantId, workspace.revision, displayName, deviceId);
+      await updateDesktopIntegrationState({ fragmentPath: renamed.localFragmentPath }, undefined, state);
       databases.clearCache();
     }),
     vscode.commands.registerCommand("tacroman.importDatabase", async () => {

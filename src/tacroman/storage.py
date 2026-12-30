@@ -34,8 +34,13 @@ def load_database(path: Path, *, language: str = "en") -> list[CommandEntry]:
     """Load generic v2 databases and transparently migrate v1 acronym data."""
     if not path.exists():
         return []
+    return parse_database(path.read_text(encoding="utf-8-sig"), language=language)
+
+
+def parse_database(content: str, *, language: str = "en") -> list[CommandEntry]:
+    """Parse the exact database contents used to construct an import preview."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(content)
     except json.JSONDecodeError as error:
         raise ValueError(translate(language, "database_invalid_json", error=error)) from error
 
@@ -47,6 +52,11 @@ def load_database(path: Path, *, language: str = "en") -> list[CommandEntry]:
 
     # The 0.1/0.2 formats were either a raw list or an object with ``acronyms``.
     if isinstance(raw, list):
+        if any(isinstance(item, dict) and ("commands" in item or "entry" in item) for item in raw):
+            raise ValueError(
+                "Diese Datei enthält LaTeX-Profile. Öffne sie über die Profilauswahl."
+                if language == "de" else "This is a LaTeX profile list. Open it using the profile picker."
+            )
         records = raw
     elif isinstance(raw, dict) and isinstance(raw.get("acronyms"), list):
         records = raw["acronyms"]

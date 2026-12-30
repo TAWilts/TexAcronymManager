@@ -44,6 +44,7 @@ type SidebarNode = GroupNode | DatabaseNode | ActionNode | AcronymNode | Message
 interface SidebarSnapshot {
   database?: vscode.Uri;
   candidates: AcronymCandidate[];
+  participant?: string;
   conflictCount?: number;
   error?: string;
 }
@@ -195,6 +196,20 @@ export class TAcroManSidebarProvider implements vscode.TreeDataProvider<SidebarN
         command: "tacroman.selectWorkspace",
         icon: "folder-opened",
       };
+      const fileAction: ActionNode = {
+        type: "action",
+        label: "Open workspace from file",
+        description: "Select a participant file or manifest",
+        command: "tacroman.openWorkspaceFile",
+        icon: "file-symlink-file",
+      };
+      const switchAction: ActionNode = {
+        type: "action",
+        label: "Switch participant",
+        description: snapshot.participant,
+        command: "tacroman.switchParticipant",
+        icon: "person",
+      };
       const output = await this.databases.getOutputUri();
       const outputAction: ActionNode = {
         type: "action",
@@ -203,22 +218,13 @@ export class TAcroManSidebarProvider implements vscode.TreeDataProvider<SidebarN
         command: "tacroman.selectOutput",
         icon: "save-as",
       };
+      const actions: SidebarNode[] = [checkAcronyms, openTAcroMan, databaseAction, fileAction, switchAction, outputAction];
       if (snapshot.error) {
-        return [checkAcronyms, openTAcroMan, databaseAction, outputAction, { type: "message", label: snapshot.error, icon: "error" }];
+        actions.push({ type: "message", label: snapshot.error, icon: "error" });
+      } else if (snapshot.conflictCount) {
+        actions.push({ type: "message", label: `${snapshot.conflictCount} conflict(s) block completion and export`, icon: "warning" });
       }
-      if (snapshot.conflictCount) {
-        return [
-          checkAcronyms,
-          openTAcroMan,
-          databaseAction,
-          outputAction,
-          { type: "message", label: `${snapshot.conflictCount} conflict(s) block completion and export`, icon: "warning" },
-        ];
-      }
-      if (!snapshot.database) {
-        return [checkAcronyms, openTAcroMan, databaseAction, outputAction];
-      }
-      return [checkAcronyms, openTAcroMan, databaseAction, outputAction];
+      return actions;
     }
 
     if (snapshot.error) {
@@ -262,6 +268,7 @@ export class TAcroManSidebarProvider implements vscode.TreeDataProvider<SidebarN
       this.snapshot = {
         database,
         candidates,
+        participant: workspace?.localOwner.display_name,
         conflictCount: workspace?.conflicts.length,
         error: this.databases.getWorkspaceError(),
       };

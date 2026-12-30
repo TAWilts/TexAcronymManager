@@ -1,8 +1,10 @@
-"""Multi-user TAcroMan workspaces composed from one fragment per installation."""
+"""Multi-user TAcroMan workspaces composed from one fragment per participant."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import getpass
@@ -24,6 +26,9 @@ MANIFEST_FILENAME = ".tacroman-workspace.json"
 FRAGMENT_GLOB = "*.tacroman.json"
 WORKSPACE_FORMAT = "tacroman-workspace"
 FRAGMENT_FORMAT = "tacroman-fragment"
+DEVICE_FORMAT = "tacroman-device"
+DEVICE_PREFIX = ".tacroman-device-"
+WRITE_LOCK = ".tacroman-write.lock"
 FORMAT_VERSION = 1
 
 
@@ -79,6 +84,33 @@ class WorkspaceConflict:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkspaceParticipant:
+    # The v1 fragment key owner.installation_id is the durable participant ID.
+    id: str
+    name: str
+    filename: str
+    count: int
+    device_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceInfo:
+    workspace_path: Path
+    workspace_id: str
+    participants: tuple[WorkspaceParticipant, ...]
+    suggested_id: str | None
+    revision: str
+
+
+@dataclass(frozen=True, slots=True)
+class DifferentialImport:
+    entries: list[CommandEntry]
+    added: list[str]
+    identical: int
+    changed: list[str]
+
+
+@dataclass(frozen=True, slots=True)
 class WorkspaceSnapshot:
     workspace_path: Path
     workspace_id: str
@@ -93,6 +125,7 @@ class WorkspaceSnapshot:
     merged_entries: tuple[MergedEntry, ...]
     conflicts: tuple[WorkspaceConflict, ...]
     fragment_count: int
+    participants: tuple[WorkspaceParticipant, ...]
 
     @property
     def entries(self) -> list[CommandEntry]:
@@ -135,6 +168,8 @@ def _utc_timestamp(value: object, label: str) -> str:
 
 
 def _read_json(path: Path) -> tuple[dict[str, object], bytes]:
+    if path.is_symlink() or not path.is_file():
+        raise WorkspaceError(f"{path.name} must be a regular workspace file.")
     try:
         content = path.read_bytes()
     except OSError as error:
@@ -351,54 +386,107 @@ def preview_local_entries(
     return _merge_sources([*foreign.values(), *local_sources], snapshot.profile, snapshot.local_owner.installation_id)
 
 
-def load_workspace(workspace_path: Path, installation_id: str) -> WorkspaceSnapshot:
-    root = workspace_path.expanduser().resolve()
+def _read_workspace(
+    path: Path,
+) -> tuple[WorkspaceInfo, dict[str, object], bytes, list[tuple[FragmentOwner, list[CommandEntry]]]]:
+    selected = path.expanduser()
+    filename = None
+    if selected.is_dir():
+        root = selected.resolve()
+    elif selected.is_file() and not selected.is_symlink() and (
+        selected.name == MANIFEST_FILENAME or selected.name.endswith(".tacroman.json")
+    ):
+        root = selected.parent.resolve()
+        filename = selected.name
+    else:
+        raise WorkspaceError("Select a workspace folder, .tacroman-workspace.json or a participant .tacroman.json file.")
+
     manifest_path = root / MANIFEST_FILENAME
     if not manifest_path.is_file():
         raise WorkspaceError(f"{MANIFEST_FILENAME} was not found in {root}.")
     manifest, manifest_content = _manifest(manifest_path)
     workspace_id = _valid_uuid(manifest.get("workspace_id"), "workspace_id")
-    profile = dict(_object(manifest.get("profile"), "profile"))
-    fragments = sorted(root.glob(FRAGMENT_GLOB), key=lambda item: item.name.encode("utf-8"))
-    if not fragments:
+    names = {item.name for item in root.iterdir()}
+    files = sorted(
+        (root / name for name in names if name.endswith(".tacroman.json")),
+        key=lambda item: item.name.encode("utf-8"),
+    )
+    if not files:
         raise WorkspaceError("The workspace does not contain a participant fragment.")
 
+    participants: list[WorkspaceParticipant] = []
+    fragments: list[tuple[FragmentOwner, list[CommandEntry]]] = []
     owners: set[str] = set()
-    all_sources: list[EntrySource] = []
-    local_fragment: Path | None = None
-    local_owner: FragmentOwner | None = None
-    local_entries: list[CommandEntry] = []
+    suggested = None
     revision_parts = [MANIFEST_FILENAME.encode("utf-8"), manifest_content]
-    for fragment_path in fragments:
-        owner, entries, content = _fragment(fragment_path, workspace_id)
-        if owner.installation_id in owners:
-            raise WorkspaceError(f"Installation {owner.display_name} owns more than one fragment.")
-        owners.add(owner.installation_id)
-        revision_parts.extend([fragment_path.name.encode("utf-8"), content])
-        if owner.installation_id == installation_id:
-            local_fragment, local_owner, local_entries = fragment_path, owner, entries
-        all_sources.extend(
-            EntrySource(entry, owner, fragment_path, index)
-            for index, entry in enumerate(entries)
-        )
-    if local_fragment is None or local_owner is None:
-        raise WorkspaceError("This installation does not own a fragment in the workspace.")
+    for file in files:
+        owner, entries, content = _fragment(file, workspace_id)
+        participant_id = owner.installation_id
+        if participant_id in owners:
+            raise WorkspaceError(f"Participant {owner.display_name} owns more than one fragment.")
+        owners.add(participant_id)
+        if file.name == filename:
+            suggested = participant_id
+        revision_parts.extend([file.name.encode("utf-8"), content])
+        # A sync provider may keep a second copy after concurrent offline handoffs.
+        # An ambiguous marker must not silently restore write access.
+        prefix = f"{DEVICE_PREFIX}{participant_id}"
+        marker = root / f"{prefix}.json"
+        if any(name.startswith(prefix) and name.endswith(".json") and name != marker.name for name in names):
+            raise WorkspaceError(f"Conflicting device files for {owner.display_name}. Resolve the sync conflict first.")
+        device_id = None
+        if marker.name in names:
+            raw, content = _read_json(marker)
+            _validate_marker(raw, DEVICE_FORMAT, marker)
+            if raw.get("workspace_id") != workspace_id or raw.get("participant_id") != participant_id:
+                raise WorkspaceError(f"{marker.name} belongs to another workspace or participant.")
+            device_id = _valid_uuid(raw.get("device_id"), "device_id")
+            revision_parts.extend([marker.name.encode("utf-8"), content])
+        participants.append(WorkspaceParticipant(participant_id, owner.display_name, file.name, len(entries), device_id))
+        fragments.append((owner, entries))
 
-    merged, conflicts = _merge_sources(all_sources, profile, installation_id)
+    if filename and filename != MANIFEST_FILENAME and not suggested:
+        raise WorkspaceError(f"{filename} is not part of this workspace.")
+    revision = sha256(b"\0".join(revision_parts)).hexdigest()
+    info = WorkspaceInfo(root, workspace_id, tuple(participants), suggested, revision)
+    return info, manifest, manifest_content, fragments
+
+
+def inspect_workspace(path: Path) -> WorkspaceInfo:
+    """Discover and validate a workspace without creating a participant or claiming it."""
+    return _read_workspace(path)[0]
+
+
+def load_workspace(workspace_path: Path, installation_id: str) -> WorkspaceSnapshot:
+    info, manifest, manifest_content, fragments = _read_workspace(workspace_path)
+    profile = dict(_object(manifest.get("profile"), "profile"))
+    sources: list[EntrySource] = []
+    local_owner = None
+    local_entries: list[CommandEntry] = []
+    for owner, entries in fragments:
+        path = info.workspace_path / fragment_filename(owner)
+        if owner.installation_id == installation_id:
+            local_owner, local_entries = owner, entries
+        sources.extend(EntrySource(entry, owner, path, index) for index, entry in enumerate(entries))
+    if local_owner is None:
+        raise WorkspaceError("This participant does not own a fragment in the workspace.")
+
+    merged, conflicts = _merge_sources(sources, profile, installation_id)
     return WorkspaceSnapshot(
-        root,
-        workspace_id,
-        str(manifest.get("name") or root.name),
+        info.workspace_path,
+        info.workspace_id,
+        str(manifest.get("name") or info.workspace_path.name),
         str(manifest.get("created_at") or ""),
         profile,
         sha256(manifest_content).hexdigest(),
-        sha256(b"\0".join(revision_parts)).hexdigest(),
-        local_fragment,
+        info.revision,
+        info.workspace_path / fragment_filename(local_owner),
         local_owner,
         tuple(local_entries),
         merged,
         conflicts,
         len(fragments),
+        info.participants,
     )
 
 
@@ -449,6 +537,11 @@ def _validate_uids(entries: list[CommandEntry]) -> None:
 
 def _fragment_payload(workspace_id: str, owner: FragmentOwner, entries: list[CommandEntry]) -> dict[str, object]:
     _validate_uids(entries)
+    for entry in entries:
+        if (not isinstance(entry.command_id, str) or not entry.command_id
+                or not isinstance(entry.values, dict)
+                or not all(isinstance(k, str) and k and isinstance(v, str) for k, v in entry.values.items())):
+            raise WorkspaceError("The entries contain an invalid schema-v2 entry.")
     return {
         "format": FRAGMENT_FORMAT,
         "format_version": FORMAT_VERSION,
@@ -476,8 +569,7 @@ def create_workspace(
     root = workspace_path.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     manifest_path = root / MANIFEST_FILENAME
-    if manifest_path.exists() or any(root.glob(FRAGMENT_GLOB)):
-        raise WorkspaceError("The selected folder already contains a TAcroMan workspace or fragments.")
+    normalise_profile(profile)
     workspace_id = str(uuid4())
     manifest = {
         "format": WORKSPACE_FORMAT,
@@ -489,9 +581,61 @@ def create_workspace(
     }
     owner = new_owner(installation_id, display_name)
     fragment_path = root / fragment_filename(owner)
-    _write_json(manifest_path, manifest)
-    _write_json(fragment_path, _fragment_payload(workspace_id, owner, []))
-    return load_workspace(root, installation_id)
+    with _write_lock(root):
+        if (manifest_path.exists() or manifest_path.is_symlink() or any(root.glob(FRAGMENT_GLOB))
+                or any(root.glob(f"{DEVICE_PREFIX}*.json"))):
+            raise WorkspaceError("The selected folder already contains a TAcroMan workspace or fragments.")
+        _write_json(manifest_path, manifest)
+        _write_json(fragment_path, _fragment_payload(workspace_id, owner, []))
+        return load_workspace(root, owner.installation_id)
+
+
+@contextmanager
+def _write_lock(root: Path) -> Iterator[None]:
+    """Serialize revision checks and writes by both hosts on a shared filesystem."""
+    lock = root.expanduser().resolve() / WRITE_LOCK
+    try:
+        lock.mkdir()
+    except FileExistsError as error:
+        raise WorkspaceConflictError("Another editor is updating this workspace. Try again.") from error
+    try:
+        yield
+    finally:
+        lock.rmdir()
+
+
+def _check_revision(current: WorkspaceSnapshot | WorkspaceInfo, expected: str) -> None:
+    if current.revision != expected:
+        raise WorkspaceConflictError("The workspace changed outside this editor. Reload it before saving again.")
+
+
+def _check_device(current: WorkspaceSnapshot, device_id: str | None, *, handoff: bool = False) -> None:
+    participant_id = current.local_owner.installation_id
+    previous = next(p.device_id for p in current.participants if p.id == participant_id)
+    if device_id is not None:
+        device_id = _valid_uuid(device_id, "device_id")
+    if previous and previous != device_id and not handoff:
+        raise WorkspaceConflictError("Another device edits this participant. Switch participants to take over.")
+    if device_id is not None and previous != device_id:
+        _write_json(current.workspace_path / f"{DEVICE_PREFIX}{participant_id}.json", {
+            "format": DEVICE_FORMAT,
+            "format_version": FORMAT_VERSION,
+            "workspace_id": current.workspace_id,
+            "participant_id": participant_id,
+            "device_id": device_id,
+        })
+
+
+def claim_participant(
+    path: Path, participant_id: str, device_id: str, expected_revision: str,
+) -> WorkspaceSnapshot:
+    """Explicit, confirmed handoff. Leave the existing participant fragment intact."""
+    root = path.expanduser().resolve()
+    with _write_lock(root):
+        current = load_workspace(root, participant_id)
+        _check_revision(current, expected_revision)
+        _check_device(current, _valid_uuid(device_id, "device_id"), handoff=True)
+        return load_workspace(root, participant_id)
 
 
 def join_workspace(
@@ -499,25 +643,22 @@ def join_workspace(
     installation_id: str,
     *,
     display_name: str | None = None,
+    expected_revision: str | None = None,
 ) -> WorkspaceSnapshot:
     root = workspace_path.expanduser().resolve()
-    manifest, _content = _manifest(root / MANIFEST_FILENAME)
-    workspace_id = _valid_uuid(manifest.get("workspace_id"), "workspace_id")
-    matching: list[Path] = []
-    for path in sorted(root.glob(FRAGMENT_GLOB), key=lambda item: item.name.encode("utf-8")):
-        owner, _entries, _raw = _fragment(path, workspace_id)
-        if owner.installation_id == installation_id:
-            matching.append(path)
-    if len(matching) > 1:
-        raise WorkspaceError("This installation owns more than one fragment.")
-    if not matching:
-        owner = new_owner(installation_id, display_name)
-        target = root / fragment_filename(owner)
-        while target.exists():
+    installation_id = _valid_uuid(installation_id, "participant_id")
+    with _write_lock(root):
+        info = inspect_workspace(root)
+        if expected_revision is not None:
+            _check_revision(info, expected_revision)
+        if not any(item.id == installation_id for item in info.participants):
             owner = new_owner(installation_id, display_name)
             target = root / fragment_filename(owner)
-        _write_json(target, _fragment_payload(workspace_id, owner, []))
-    return load_workspace(root, installation_id)
+            while target.exists():
+                owner = new_owner(installation_id, display_name)
+                target = root / fragment_filename(owner)
+            _write_json(target, _fragment_payload(info.workspace_id, owner, []))
+        return load_workspace(root, installation_id)
 
 
 def save_local_entries(
@@ -525,15 +666,15 @@ def save_local_entries(
     installation_id: str,
     expected_revision: str,
     entries: list[CommandEntry],
+    device_id: str | None = None,
 ) -> WorkspaceSnapshot:
-    current = load_workspace(workspace_path, installation_id)
-    if current.revision != expected_revision:
-        raise WorkspaceConflictError("The workspace changed outside this editor. Reload it before saving again.")
-    _write_json(
-        current.local_fragment_path,
-        _fragment_payload(current.workspace_id, current.local_owner, entries),
-    )
-    return load_workspace(workspace_path, installation_id)
+    with _write_lock(workspace_path):
+        current = load_workspace(workspace_path, installation_id)
+        _check_revision(current, expected_revision)
+        fragment = _fragment_payload(current.workspace_id, current.local_owner, entries)
+        _check_device(current, device_id)
+        _write_json(current.local_fragment_path, fragment)
+        return load_workspace(workspace_path, installation_id)
 
 
 def save_workspace_profile(
@@ -541,15 +682,18 @@ def save_workspace_profile(
     installation_id: str,
     expected_revision: str,
     profile: dict[str, object],
+    device_id: str | None = None,
 ) -> WorkspaceSnapshot:
-    current = load_workspace(workspace_path, installation_id)
-    if current.revision != expected_revision:
-        raise WorkspaceConflictError("The workspace changed outside this editor. Reload it before saving again.")
-    manifest_path = current.workspace_path / MANIFEST_FILENAME
-    manifest, _content = _manifest(manifest_path)
-    manifest["profile"] = profile
-    _write_json(manifest_path, manifest)
-    return load_workspace(workspace_path, installation_id)
+    with _write_lock(workspace_path):
+        current = load_workspace(workspace_path, installation_id)
+        _check_revision(current, expected_revision)
+        manifest_path = current.workspace_path / MANIFEST_FILENAME
+        manifest, _content = _manifest(manifest_path)
+        normalise_profile(profile)
+        manifest["profile"] = profile
+        _check_device(current, device_id)
+        _write_json(manifest_path, manifest)
+        return load_workspace(workspace_path, installation_id)
 
 
 def rename_participant(
@@ -557,24 +701,54 @@ def rename_participant(
     installation_id: str,
     expected_revision: str,
     display_name: str,
+    device_id: str | None = None,
 ) -> WorkspaceSnapshot:
-    current = load_workspace(workspace_path, installation_id)
-    if current.revision != expected_revision:
-        raise WorkspaceConflictError("The workspace changed outside this editor. Reload it before renaming.")
-    owner = FragmentOwner(
-        current.local_owner.installation_id,
-        _safe_display_name(display_name),
-        current.local_owner.created_at,
-        current.local_owner.suffix,
-    )
-    target = current.workspace_path / fragment_filename(owner)
-    same_target = os.path.normcase(str(target)) == os.path.normcase(str(current.local_fragment_path))
-    if not same_target and target.exists():
-        raise WorkspaceError(f"{target.name} already exists.")
-    _write_json(current.local_fragment_path, _fragment_payload(current.workspace_id, owner, list(current.local_entries)))
-    if target.name != current.local_fragment_path.name:
-        os.replace(current.local_fragment_path, target)
-    return load_workspace(workspace_path, installation_id)
+    with _write_lock(workspace_path):
+        current = load_workspace(workspace_path, installation_id)
+        _check_revision(current, expected_revision)
+        owner = FragmentOwner(
+            current.local_owner.installation_id,
+            _safe_display_name(display_name),
+            current.local_owner.created_at,
+            current.local_owner.suffix,
+        )
+        target = current.workspace_path / fragment_filename(owner)
+        same_target = os.path.normcase(str(target)) == os.path.normcase(str(current.local_fragment_path))
+        if not same_target and target.exists():
+            raise WorkspaceError(f"{target.name} already exists.")
+        _check_device(current, device_id)
+        _write_json(current.local_fragment_path, _fragment_payload(current.workspace_id, owner, list(current.local_entries)))
+        if target.name != current.local_fragment_path.name:
+            os.replace(current.local_fragment_path, target)
+        return load_workspace(workspace_path, installation_id)
+
+
+def differential_import(snapshot: WorkspaceSnapshot, imported: list[CommandEntry]) -> DifferentialImport:
+    """Only propose additions that are safe against every owner and every other incoming row."""
+    _validate_uids(imported)
+    existing = [source.entry for merged in snapshot.merged_entries for source in merged.sources]
+    existing.extend(source.entry for conflict in snapshot.conflicts for source in conflict.variants)
+    candidates = existing + imported
+    commands = command_map(snapshot.profile)
+    seen = {_entry_values(entry) for entry in existing}
+    entries = list(snapshot.local_entries)
+    added: list[str] = []
+    changed: list[str] = []
+    identical = 0
+    for entry in imported:
+        content = _entry_values(entry)
+        if content in seen:
+            identical += 1
+        elif any(
+            _same_identity(entry, candidate, commands) and _entry_values(candidate) != content
+            for candidate in candidates if candidate is not entry
+        ):
+            changed.append(_primary_label(entry, snapshot.profile))
+        else:
+            entries.append(entry)
+            seen.add(content)
+            added.append(_primary_label(entry, snapshot.profile))
+    return DifferentialImport(entries, added, identical, changed)
 
 
 def merge_legacy_entries(
